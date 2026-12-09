@@ -1570,6 +1570,8 @@ const BlockW = struct {
     /// Null after AdaLN precompute has folded this block's modulation into
     /// `Model.adaln_tables` and released the 260M-param weight.
     adaln: ?AdalnW,
+    /// qkv/out/fc arrays are slot-borrowed; `deinit` must not free them.
+    stream_borrow: bool = false,
 
     fn load(w: *const Weights, a: std.mem.Allocator, idx: u32, cfg: Config, dt: mlx.mlx_dtype, s: S, stream_tensors: ?[]const dit_stream_mod.StreamTensor) !BlockW {
         const pfx = try std.fmt.allocPrint(a, "blocks.{d}", .{idx});
@@ -1590,6 +1592,7 @@ const BlockW = struct {
             .attn = if (stream) |st| try AttnW.loadStreamed(w, a, attn_p, cfg, dt, s, st) else try AttnW.load(w, a, attn_p, cfg, dt, s),
             .mlp = if (stream) |st| try MlpW.loadStreamed(w, a, mlp_p, cfg, dt, s, st) else try MlpW.load(w, a, mlp_p, cfg, dt, s),
             .adaln = try AdalnW.load(w, a, adaln_p, cfg, 6, 3, dt, s),
+            .stream_borrow = stream != null,
         };
         errdefer r.deinit();
         return r;
@@ -1597,8 +1600,14 @@ const BlockW = struct {
     fn deinit(self: *BlockW) void {
         _ = mlx.mlx_array_free(self.norm1);
         _ = mlx.mlx_array_free(self.norm2);
-        self.attn.deinit();
-        self.mlp.deinit();
+        if (self.stream_borrow) {
+            _ = mlx.mlx_array_free(self.attn.q_norm);
+            _ = mlx.mlx_array_free(self.attn.k_norm);
+            if (self.attn.gate) |*g| g.deinit();
+        } else {
+            self.attn.deinit();
+            self.mlp.deinit();
+        }
         if (self.adaln) |*ad| ad.deinit();
     }
 };
@@ -5649,6 +5658,11 @@ pub fn loadDitStreaming(allocator: std.mem.Allocator, path: []const u8, cfg: Con
     var plan = try dit_stream_mod.planStreamed(allocator, &header, cfg.num_layers, .{ .pipeline = true });
     var streamer = try dit_stream_mod.BlockStreamer.init(allocator, path, cfg.num_layers, .{ .pipeline = true }, s);
     errdefer streamer.deinit();
+    log.info("[minimax-h3] dit stream: {d} blocks, {d:.2} GiB/slot x {d}\n", .{
+        streamer.plan.streamed.len,
+        @as(f64, @floatFromInt(streamer.slot_bytes)) / (1024.0 * 1024.0 * 1024.0),
+        streamer.slots.len,
+    });
     dit_stream_mod.setLoadSkipPlan(&plan);
     defer dit_stream_mod.setLoadSkipPlan(null);
     var dw = try model_mod.loadWeightsSingleFileOpt(allocator, path, .{ .skip = dit_stream_mod.loadSkipKey });

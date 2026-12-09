@@ -242,8 +242,7 @@ pub const BlockStreamer = struct {
     work: std.Io.Condition = .init,
     work_lock: std.Io.Mutex = .init,
     shutdown: bool = false,
-    job_block: ?u32 = null,
-    job_slot: ?*SlotArrays = null,
+    pending: std.ArrayListUnmanaged(struct { block: u32, slot: *SlotArrays }) = .empty,
     bytes_read: u64 = 0,
     wait_ns: u64 = 0,
     read_ns: u64 = 0,
@@ -304,6 +303,10 @@ pub const BlockStreamer = struct {
             .workers = workers,
         };
         for (self.workers) |*t| t.* = try std.Thread.spawn(.{}, workerMain, .{self});
+        var primed: u32 = 0;
+        while (primed < nslots and primed < self.plan.streamed.len) : (primed += 1) {
+            self.scheduleRead(self.plan.streamed[primed], &self.slots[primed]);
+        }
         return self;
     }
 
@@ -314,6 +317,7 @@ pub const BlockStreamer = struct {
         self.work_lock.unlock(stream_io);
         for (self.workers) |t| t.join();
         self.allocator.free(self.workers);
+        self.pending.deinit(self.allocator);
         for (self.slots) |*sl| {
             var it = sl.arrays.iterator();
             while (it.next()) |e| {
@@ -398,8 +402,12 @@ pub const BlockStreamer = struct {
         slot.block = block;
         slot.read_done.reset();
         self.work_lock.lockUncancelable(stream_io);
-        self.job_block = block;
-        self.job_slot = slot;
+        self.pending.append(self.allocator, .{ .block = block, .slot = slot }) catch {
+            slot.block = null;
+            slot.read_done.set();
+            self.work_lock.unlock(stream_io);
+            return;
+        };
         self.work.broadcast(stream_io);
         self.work_lock.unlock(stream_io);
     }
@@ -424,21 +432,18 @@ pub const BlockStreamer = struct {
     fn workerMain(self: *BlockStreamer) void {
         while (true) {
             self.work_lock.lockUncancelable(stream_io);
-            while (self.job_slot == null and !self.shutdown) self.work.waitUncancelable(stream_io, &self.work_lock);
-            if (self.shutdown and self.job_slot == null) {
+            while (self.pending.items.len == 0 and !self.shutdown) self.work.waitUncancelable(stream_io, &self.work_lock);
+            if (self.shutdown and self.pending.items.len == 0) {
                 self.work_lock.unlock(stream_io);
                 return;
             }
-            const block = self.job_block.?;
-            const slot = self.job_slot.?;
-            self.job_block = null;
-            self.job_slot = null;
+            const job = self.pending.orderedRemove(0);
             self.work_lock.unlock(stream_io);
 
             var sw = io_util.Stopwatch.init(stream_io);
-            self.readBlock(block, slot) catch {};
+            self.readBlock(job.block, job.slot) catch {};
             self.read_ns += sw.read();
-            slot.read_done.set();
+            job.slot.read_done.set();
         }
     }
 
@@ -463,59 +468,42 @@ pub const BlockStreamer = struct {
             const k = try tensorKey(self.allocator, t.part_path, t.param);
             defer self.allocator.free(k);
             const stage = slot.staging.get(k) orelse return error.DitStreamStaging;
-            const arrp = slot.arrays.getPtr(k) orelse return error.DitStreamStaging;
-            try uploadBytes(arrp, stage, t.spec, self.allocator);
+            const arr = slot.arrays.get(k) orelse return error.DitStreamStaging;
+            try uploadBytes(arr, stage, t.spec);
         }
     }
 };
 
-fn uploadBytes(arr: *mlx.mlx_array, bytes: []const u8, spec: TensorSpec, a: std.mem.Allocator) !void {
-    const cs = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(cs);
-    const dt: mlx.mlx_dtype = switch (spec.dtype) {
-        .u32 => .uint32,
-        .bf16 => .bfloat16,
-        .f32 => .float32,
-        .other => return error.DitStreamDtype,
-    };
-    const shape = [_]c_int{ @intCast(spec.shape[0]), @intCast(spec.shape[1]) };
-    const elem: usize = switch (dt) {
-        .uint32 => 4,
-        .bfloat16 => 2,
-        .float32 => 4,
-        else => return error.DitStreamDtype,
-    };
-    const need = spec.shape[0] * spec.shape[1] * elem;
-    if (need != bytes.len) return error.DitStreamStaging;
-    const copy = try a.alloc(u8, bytes.len);
-    defer a.free(copy);
-    @memcpy(copy, bytes);
-    const next = mlx.mlx_array_new_data(copy.ptr, &shape, 2, dt);
-    try mlx.check(mlx.mlx_array_eval(next));
-    _ = mlx.mlx_array_free(arr.*);
-    arr.* = next;
+/// Copy staging bytes into an already-eval'd slot array (unified memory). Do not
+/// wrap a fresh `mlx_array_new_data` and free the host buffer: eval does not
+/// always copy before return, and a CPU-stream replace hung the first denoise.
+fn uploadBytes(arr: mlx.mlx_array, bytes: []const u8, spec: TensorSpec) !void {
+    try mlx.check(mlx.mlx_array_eval(arr));
+    const n = mlx.mlx_array_size(arr) * mlx.mlx_array_itemsize(arr);
+    if (n != bytes.len or n != spec.nbytes) return error.DitStreamStaging;
+    const p = mlx.mlx_array_data_uint8(arr) orelse return error.DitStreamStaging;
+    @memcpy(@constCast(p)[0..n], bytes);
 }
 
 fn specsEqual(a: TensorSpec, b: TensorSpec) bool {
     return a.nbytes == b.nbytes and a.dtype == b.dtype and a.shape[0] == b.shape[0] and a.shape[1] == b.shape[1];
 }
 
-/// Evaluated zero quant linears for a streamed block before the first acquire.
-pub fn placeholderLinear(_: std.mem.Allocator, w: TensorSpec, sc: TensorSpec, bi: TensorSpec, in_features: u32, dtype: mlx.mlx_dtype, s: S) !MfLinear {
+/// Metadata-only quant linear; arrays stay null until `streamAttachBlock`.
+/// Full-size zeros here kept a whole DiT of GPU buffers, so streaming never
+/// dropped residency and the first denoise eval hung.
+pub fn placeholderLinear(_: std.mem.Allocator, w: TensorSpec, sc: TensorSpec, bi: TensorSpec, in_features: u32, dtype: mlx.mlx_dtype, _: S) !MfLinear {
+    _ = bi;
     const w_cols: u32 = @intCast(w.shape[1]);
     const s_cols: u32 = @intCast(sc.shape[1]);
     const bits: u32 = @intCast(@divExact(32 * w_cols, in_features));
     const gs: u32 = @intCast(@divExact(in_features, s_cols));
-    const weight = try zerosForSpec(w, s);
-    errdefer _ = mlx.mlx_array_free(weight);
-    const scales = try zerosForSpec(sc, s);
-    errdefer _ = mlx.mlx_array_free(scales);
-    const biases = try zerosForSpec(bi, s);
+    const none = mlx.mlx_array{ .ctx = null };
     return .{
         .quantized = true,
-        .w = weight,
-        .scales = scales,
-        .biases = biases,
+        .w = none,
+        .scales = none,
+        .biases = none,
         .dtype = dtype,
         .bits = bits,
         .group_size = gs,
@@ -640,7 +628,8 @@ test "dit stream: planStreamed marks block linears, not norms" {
     try testing.expectEqual(@as(usize, 1), plan.streamed.len);
     try testing.expectEqual(@as(u32, 0), plan.streamed[0]);
     try testing.expect(plan.by_block[0].items.len == 1);
-    try testing.expect(plan.non_block_bytes > plan.block_stream_bytes);
+    try testing.expectEqual(@as(u64, 800), plan.block_stream_bytes);
+    try testing.expectEqual(@as(u64, 576), plan.non_block_bytes);
 }
 
 test "dit stream: parseBlockKey reads param after dotted part paths" {
@@ -662,4 +651,17 @@ test "dit stream: skipStreamedKey matches planned tensors only" {
     try testing.expect(skipStreamedKey("blocks.1.mlp.fc2.scales", &plan));
     try testing.expect(!skipStreamedKey("blocks.1.mlp.fc2.bias", &plan));
     try testing.expect(!skipStreamedKey("blocks.0.mlp.fc2.scales", &plan));
+}
+
+test "dit stream: placeholderLinear holds metadata only" {
+    const w = TensorSpec{ .shape = .{ 32, 20 }, .dtype = .u32, .offset = 0, .nbytes = 2560 };
+    const sc = TensorSpec{ .shape = .{ 32, 5 }, .dtype = .bf16, .offset = 0, .nbytes = 320 };
+    const bi = TensorSpec{ .shape = .{ 32, 5 }, .dtype = .bf16, .offset = 0, .nbytes = 320 };
+    const lin = try placeholderLinear(testing.allocator, w, sc, bi, 160, .bfloat16, undefined);
+    try testing.expect(lin.quantized);
+    try testing.expectEqual(@as(u32, 4), lin.bits);
+    try testing.expectEqual(@as(u32, 32), lin.group_size);
+    try testing.expect(lin.w.ctx == null);
+    try testing.expect(lin.scales.ctx == null);
+    try testing.expect(lin.biases.ctx == null);
 }
