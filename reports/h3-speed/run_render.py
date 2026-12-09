@@ -49,7 +49,7 @@ DIT_RESIDENT_RE = re.compile(
     r"\[minimax-h3\] dit resident: ([\d.]+) GB mlx-active"
 )
 STREAM_BYTES_RE = re.compile(
-    r"\[minimax-h3\] dit stream bytes read: ([\d.]+) GiB"
+    r"\[minimax-h3\] dit stream(?:: bytes read)?(?:\s*:)? ([\d.]+) GiB read"
 )
 STREAM_WAIT_RE = re.compile(r"stream read wait (\d+) ms")
 SWAP_RE = re.compile(

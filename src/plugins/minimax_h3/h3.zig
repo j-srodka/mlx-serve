@@ -1312,7 +1312,6 @@ const AttnW = struct {
     }
 
     fn loadStreamed(w: *const Weights, a: std.mem.Allocator, prefix: []const u8, cfg: Config, dt: mlx.mlx_dtype, s: S, st: []const dit_stream_mod.StreamTensor) !AttnW {
-        _ = prefix;
         const qw = dit_stream_mod.specFor(st, "attn.qkv_proj", "weight") orelse return error.DitStreamPlan;
         const qs = dit_stream_mod.specFor(st, "attn.qkv_proj", "scales") orelse return error.DitStreamPlan;
         const qb = dit_stream_mod.specFor(st, "attn.qkv_proj", "biases") orelse return error.DitStreamPlan;
@@ -1359,8 +1358,7 @@ const MlpW = struct {
         self.fc2.deinit();
     }
 
-    fn loadStreamed(_: *const Weights, a: std.mem.Allocator, prefix: []const u8, cfg: Config, dt: mlx.mlx_dtype, s: S, st: []const dit_stream_mod.StreamTensor) !MlpW {
-        _ = prefix;
+    fn loadStreamed(_: *const Weights, a: std.mem.Allocator, _: []const u8, cfg: Config, dt: mlx.mlx_dtype, s: S, st: []const dit_stream_mod.StreamTensor) !MlpW {
         const f1w = dit_stream_mod.specFor(st, "mlp.fc1", "weight") orelse return error.DitStreamPlan;
         const f1s = dit_stream_mod.specFor(st, "mlp.fc1", "scales") orelse return error.DitStreamPlan;
         const f1b = dit_stream_mod.specFor(st, "mlp.fc1", "biases") orelse return error.DitStreamPlan;

@@ -538,20 +538,18 @@ fn parseBlockKey(key: []const u8) ?ParsedKey {
     const dot = std.mem.indexOf(u8, rest, ".") orelse return null;
     const block = std.fmt.parseInt(u32, rest[0..dot], 10) catch return null;
     rest = rest[dot + 1 ..];
-    const part: Part = if (std.mem.startsWith(u8, rest, "attn.qkv_proj."))
-        .qkv
+    const picked: struct { prefix: []const u8, part: Part } = if (std.mem.startsWith(u8, rest, "attn.qkv_proj."))
+        .{ .prefix = "attn.qkv_proj.", .part = .qkv }
     else if (std.mem.startsWith(u8, rest, "attn.out_proj."))
-        .out
+        .{ .prefix = "attn.out_proj.", .part = .out }
     else if (std.mem.startsWith(u8, rest, "mlp.fc1."))
-        .fc1
+        .{ .prefix = "mlp.fc1.", .part = .fc1 }
     else if (std.mem.startsWith(u8, rest, "mlp.fc2."))
-        .fc2
+        .{ .prefix = "mlp.fc2.", .part = .fc2 }
     else
         return null;
-    const param_str = if (part == .qkv or part == .out or part == .fc1 or part == .fc2) blk: {
-        const i = std.mem.indexOf(u8, rest, ".") orelse return null;
-        break :blk rest[i + 1 ..];
-    } else return null;
+    const part = picked.part;
+    const param_str = rest[picked.prefix.len..];
     const param: Param = if (std.mem.eql(u8, param_str, "weight"))
         .weight
     else if (std.mem.eql(u8, param_str, "scales"))
@@ -633,6 +631,14 @@ test "dit stream: planStreamed marks block linears, not norms" {
     try testing.expectEqual(@as(u32, 0), plan.streamed[0]);
     try testing.expect(plan.by_block[0].items.len == 1);
     try testing.expect(plan.non_block_bytes > plan.block_stream_bytes);
+}
+
+test "dit stream: parseBlockKey reads param after dotted part paths" {
+    const k = "blocks.0.attn.qkv_proj.weight";
+    const p = parseBlockKey(k) orelse return error.TestExpectedEqual;
+    try testing.expectEqual(@as(u32, 0), p.block);
+    try testing.expect(p.part == .qkv);
+    try testing.expect(p.param == .weight);
 }
 
 test "dit stream: skipStreamedKey matches planned tensors only" {
