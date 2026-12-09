@@ -333,7 +333,8 @@ pub const BlockStreamer = struct {
             sl.staging.deinit(self.allocator);
         }
         self.allocator.free(self.slots);
-        self.template.deinit(self.allocator);
+        // template buckets were grown with the key arena, not `self.allocator`.
+        self.template.deinit(self.key_arena.allocator());
         self.key_arena.deinit();
         self.plan.deinit(self.allocator);
         self.fd.close();
