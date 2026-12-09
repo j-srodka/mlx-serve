@@ -913,6 +913,29 @@ pub const PackedLayout = struct {
         unreachable;
     }
 
+    pub fn tokenReductionLayoutInput(self: *const PackedLayout) ?tr_mod.LayoutInput {
+        var video_start: ?u32 = null;
+        var video_rows: u32 = 0;
+        for (self.segments) |seg| {
+            switch (seg.kind) {
+                .video, .video_pin => {
+                    if (video_start == null) video_start = seg.start;
+                    video_rows += seg.end - seg.start;
+                },
+                else => {},
+            }
+        }
+        const vs = video_start orelse return null;
+        return .{
+            .seq_len = self.seq_len,
+            .video_target_start = vs,
+            .video_rows = video_rows,
+            .latent_t = self.latent_t,
+            .latent_h = self.latent_h,
+            .latent_w = self.latent_w,
+        };
+    }
+
     /// The free (denoised) target audio segment. Pins sit beside it as `.audio_pin`; an image
     /// layout has none, so only a caller that knows it has audio rows may ask.
     pub fn audioSegment(self: *const PackedLayout) Segment {
@@ -2406,6 +2429,8 @@ pub const Model = struct {
     ane_rest: []AneRestMlp = &.{},
     /// Set for one denoise forward when `token_reduction` is on.
     tr_denoise: ?struct { step: u32, steps: u32 } = null,
+    /// Borrowed for the generate scope; built from `PackedLayout` when token reduction is on.
+    tr_plan: ?*const tr_mod.Plan = null,
 
     pub fn load(allocator: std.mem.Allocator, w: *Weights, cfg: Config, dt: mlx.mlx_dtype, s: S) !Model {
         var m: Model = undefined;
@@ -3141,10 +3166,12 @@ pub const Model = struct {
         const fused: ?FusedMod = if (row_mod.ctx != null) .{ .row_mod = row_mod, .eps = eps_a } else null;
 
         var tr_state: tr_mod.State = .{};
+        defer tr_state.deinit();
+        const tr_on = self.tr_denoise != null and self.tr_plan != null and self.split == null and self.vsa == null;
         const restore_bi = if (self.tr_denoise) |td| tr_mod.restoreBlockIndex(td.step, td.steps) else 0;
 
         for (self.blocks, 0..) |*b, bi| {
-            if (self.tr_denoise != null and tr_state.paired and bi == restore_bi) tr_state.leaveBeforeRestore();
+            if (tr_on and tr_state.paired and bi == restore_bi) try tr_state.leaveBeforeRestore(h, self.tr_plan.?, a, s);
             var mods: [6]mlx.mlx_array = undefined;
             var mods_owned = true;
             if (self.ablate == .adaln) {
@@ -3194,7 +3221,7 @@ pub const Model = struct {
             const mo = if (self.ablate == .mlp) try contig(m2, s) else try self.mlpMaybeAne(&b.mlp, m2, bi, s);
             defer _ = mlx.mlx_array_free(mo);
             pend = PendingGate.init(mo, mods[5]);
-            if (self.tr_denoise != null and bi == 3) tr_state.enterAfterBlock3();
+            if (tr_on and bi == 3) try tr_state.enterAfterBlock3(h, self.tr_plan.?, a, s);
         }
         try applyPending(h, &pend, runs, a, s);
     }
@@ -6285,6 +6312,18 @@ fn generateOne(
         }
         model.vsa = if (vsa_plan) |*p| p else null;
         defer model.vsa = null;
+
+        var tr_plan_owned: ?tr_mod.Plan = null;
+        if (req.token_reduction) {
+            if (model.split != null) return error.TokenReductionWithSplit;
+            if (vsa_plan != null) return error.TokenReductionWithVsa;
+            const lin = layout.tokenReductionLayoutInput() orelse return error.TokenReductionLayout;
+            tr_plan_owned = (try tr_mod.planFromLayout(allocator, lin)) orelse return error.TokenReductionLayout;
+        }
+        defer if (tr_plan_owned) |*pl| pl.deinit(allocator);
+        model.tr_plan = if (tr_plan_owned) |*pl| pl else null;
+        defer model.tr_plan = null;
+
         var bcast_reused: u32 = 0;
 
         // ── step cache (TeaCache-style velocity reuse, OPT-IN) ──

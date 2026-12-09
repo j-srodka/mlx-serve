@@ -701,6 +701,8 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     const speed_for_tr = h3.resolveSpeed(fast_for_tr, distilled_for_speed);
     if (tr_mod.tokenReductionRefusal(width, height, layers, speed_for_tr.bcast_k > 0 or speed_for_tr.step_cache > 0)) |msg|
         return Verdict.named(.unsupported, msg);
+    if (token_reduction and e.vsa != null)
+        return Verdict.named(.unsupported, "token_reduction cannot be combined with VSA sparse attention");
     const requested_frames = u32Field(&b, "num_frames", 56);
     if (width % 32 != 0 or height % 32 != 0) return bad("width and height must be multiples of 32");
     if (turbo and steps < 4) return bad("turbo needs at least 4 steps (the distillation's own floor, and its default)");
