@@ -1074,7 +1074,7 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
         if (turbo) lora_bytes += dir.fileBytes("turbo_lora.safetensors");
         for (e.lora_paths[0..e.lora_n]) |lp| {
             const f = std.Io.Dir.openFileAbsolute(io, lp, .{}) catch continue;
-            const st = f.stat(io, .size) catch {
+            const st = f.stat(io) catch {
                 f.close(io);
                 continue;
             };
@@ -1085,7 +1085,7 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
             gpa,
             paths.dit,
             e.geometry.dit.num_layers,
-            rows,
+            @intCast(rows),
             width,
             height,
             shape.frame_count,

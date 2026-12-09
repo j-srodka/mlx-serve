@@ -37,7 +37,7 @@ pub fn admit(
 ) !Report {
     var dit_h = try dit_stream.scanHeader(a, dit_path);
     defer dit_h.deinit();
-    const plan = try dit_stream.planStreamed(a, &dit_h, num_layers, .{ .pipeline = true });
+    var plan = try dit_stream.planStreamed(a, &dit_h, num_layers, .{ .pipeline = true });
     defer plan.deinit(a);
 
     const te_layer_bytes = maxTeLayerBytes(te_header);

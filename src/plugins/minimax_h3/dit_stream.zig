@@ -5,10 +5,42 @@ const mlx = @import("../../mlx/ffi.zig");
 const io_expert = @import("../../sdk/weights/streamed/expert/io.zig");
 const mage_flow = @import("../mage_flow/mage_flow.zig");
 const log = @import("../../sdk/util/log.zig");
+const io_util = @import("../../sdk/util/io_util.zig");
 
 const MfLinear = mage_flow.MfLinear;
 const S = mlx.mlx_stream;
 const testing = std.testing;
+const stream_io = std.Io.Threaded.global_single_threaded.io();
+const TensorMap = std.StringHashMapUnmanaged;
+
+fn tensorKey(a: std.mem.Allocator, part: []const u8, param: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(a, "{s}\x1f{s}", .{ part, param });
+}
+
+const SlotReadiness = struct {
+    mu: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+    done: bool = true,
+
+    fn reset(self: *SlotReadiness) void {
+        self.mu.lockUncancelable(stream_io);
+        self.done = false;
+        self.mu.unlock(stream_io);
+    }
+
+    fn set(self: *SlotReadiness) void {
+        self.mu.lockUncancelable(stream_io);
+        self.done = true;
+        self.cond.broadcast(stream_io);
+        self.mu.unlock(stream_io);
+    }
+
+    fn wait(self: *SlotReadiness) void {
+        self.mu.lockUncancelable(stream_io);
+        defer self.mu.unlock(stream_io);
+        while (!self.done) self.cond.waitUncancelable(stream_io, &self.mu);
+    }
+};
 
 pub const Part = enum { qkv, out, fc1, fc2 };
 pub const Param = enum { weight, scales, biases, bias };
@@ -80,7 +112,7 @@ pub fn scanHeader(a: std.mem.Allocator, abs_path: []const u8) !Index {
         const parsed = parseBlockKey(kv.key_ptr.*) orelse continue;
         const v = kv.value_ptr.*;
         if (v != .object) return error.DitStreamHeader;
-        const spec = try metaToSpec(ar, v, base, fd.size) catch return error.DitStreamHeader;
+        const spec = metaToSpec(ar, v, base, fd.size) catch return error.DitStreamHeader;
         const gop = try idx.tensors.getOrPut(ar, kv.key_ptr.*);
         gop.key_ptr.* = try ar.dupe(u8, kv.key_ptr.*);
         gop.value_ptr.* = spec;
@@ -89,7 +121,8 @@ pub fn scanHeader(a: std.mem.Allocator, abs_path: []const u8) !Index {
     return idx;
 }
 
-pub const BlockPlan = std.ArrayListUnmanaged(struct { part_path: []const u8, param: []const u8, spec: TensorSpec });
+pub const StreamTensor = struct { part_path: []const u8, param: []const u8, spec: TensorSpec };
+pub const BlockPlan = std.ArrayListUnmanaged(StreamTensor);
 
 pub const Plan = struct {
     /// block index -> tensors to stream for that block
@@ -109,7 +142,7 @@ pub const Plan = struct {
 
 pub fn planStreamed(a: std.mem.Allocator, idx: *const Index, num_layers: u32, policy: Policy) !Plan {
     var by_block = try a.alloc(BlockPlan, num_layers);
-    @memset(by_block, .{});
+    for (by_block) |*bp| bp.* = .empty;
     var streamed: std.ArrayListUnmanaged(u32) = .empty;
     var block_stream_bytes: u64 = 0;
     var non_block_bytes: u64 = 0;
@@ -177,13 +210,23 @@ pub fn skipStreamedKey(key: []const u8, plan: *const Plan) bool {
     return true;
 }
 
+var load_skip_plan: ?*const Plan = null;
+
+pub fn setLoadSkipPlan(p: ?*const Plan) void {
+    load_skip_plan = p;
+}
+
+pub fn loadSkipKey(key: []const u8) bool {
+    const p = load_skip_plan orelse return false;
+    return skipStreamedKey(key, p);
+}
+
 pub const SlotArrays = struct {
-    /// (part_path, param) -> evaluated array
-    arrays: std.AutoArrayHashMapUnmanaged(struct { []const u8, []const u8 }, mlx.mlx_array),
-    staging: std.AutoArrayHashMapUnmanaged(struct { []const u8, []const u8 }, []u8),
+    arrays: TensorMap(mlx.mlx_array),
+    staging: TensorMap([]u8),
     block: ?u32 = null,
     in_use: bool = false,
-    read_done: std.Thread.ResetEvent = .{},
+    read_done: SlotReadiness = .{},
 };
 
 pub const BlockStreamer = struct {
@@ -192,11 +235,12 @@ pub const BlockStreamer = struct {
     fd: io_expert.UncachedFd,
     plan: Plan,
     slots: []SlotArrays,
-    template: std.AutoArrayHashMapUnmanaged(struct { []const u8, []const u8 }, TensorSpec),
+    template: TensorMap(TensorSpec),
+    key_arena: std.heap.ArenaAllocator,
     slot_bytes: u64,
     workers: []std.Thread,
-    work: std.Thread.Condition = .{},
-    work_lock: std.Thread.Mutex = .{},
+    work: std.Io.Condition = .init,
+    work_lock: std.Io.Mutex = .init,
     shutdown: bool = false,
     job_block: ?u32 = null,
     job_slot: ?*SlotArrays = null,
@@ -207,35 +251,40 @@ pub const BlockStreamer = struct {
     pub fn init(a: std.mem.Allocator, dit_path: []const u8, num_layers: u32, policy: Policy, s: S) !*BlockStreamer {
         var header = try scanHeader(a, dit_path);
         defer header.deinit();
-        var plan = try planStreamed(a, &header, num_layers, policy);
+        const plan = try planStreamed(a, &header, num_layers, policy);
         const pathz = try a.dupeSentinel(u8, dit_path, 0);
         errdefer a.free(pathz);
         const fd = try io_expert.openUncached(pathz.ptr, null);
         errdefer fd.close();
 
-        var template: std.AutoArrayHashMapUnmanaged(struct { []const u8, []const u8 }, TensorSpec) = .empty;
+        var key_arena = std.heap.ArenaAllocator.init(a);
+        errdefer key_arena.deinit();
+        const kar = key_arena.allocator();
+        var template: TensorMap(TensorSpec) = .empty;
         for (plan.streamed) |b| {
             for (plan.by_block[b].items) |t| {
-                const k = .{ t.part_path, t.param };
-                const gop = try template.getOrPut(a, k);
+                const k = try tensorKey(kar, t.part_path, t.param);
+                const gop = try template.getOrPut(kar, k);
                 if (!gop.found_existing) gop.value_ptr.* = t.spec else if (!specsEqual(gop.value_ptr.*, t.spec)) return error.DitStreamShapeMismatch;
             }
         }
 
         const nslots = policy.slotCount(@intCast(plan.streamed.len));
         const slots = try a.alloc(SlotArrays, nslots);
-        for (slots) |*sl| sl.* = .{ .read_done = .{} };
+        for (slots) |*sl| sl.* = .{ .arrays = .empty, .staging = .empty, .read_done = .{ .done = true } };
 
         var slot_bytes: u64 = 0;
-        var kit = template.iterator();
-        while (kit.next()) |e| {
-            slot_bytes += e.value_ptr.nbytes;
+        var kit = template.keyIterator();
+        while (kit.next()) |key| {
+            const spec = template.get(key.*).?;
+            slot_bytes += spec.nbytes;
             for (slots) |*sl| {
-                const arr = try zerosForSpec(a, e.value_ptr.*, s);
-                const gop = try sl.arrays.getOrPut(a, e.key_ptr.*);
-                gop.value_ptr.* = arr;
-                const stage = try a.alloc(u8, @intCast(e.value_ptr.nbytes));
-                try sl.staging.put(a, e.key_ptr.*, stage);
+                const arr = try zerosForSpec(spec, s);
+                const dup_k = try a.dupe(u8, key.*);
+                try sl.arrays.put(a, dup_k, arr);
+                const stage = try a.alloc(u8, @intCast(spec.nbytes));
+                const dup_k2 = try a.dupe(u8, key.*);
+                try sl.staging.put(a, dup_k2, stage);
             }
         }
 
@@ -250,6 +299,7 @@ pub const BlockStreamer = struct {
             .plan = plan,
             .slots = slots,
             .template = template,
+            .key_arena = key_arena,
             .slot_bytes = slot_bytes,
             .workers = workers,
         };
@@ -259,21 +309,28 @@ pub const BlockStreamer = struct {
 
     pub fn deinit(self: *BlockStreamer) void {
         self.shutdown = true;
-        self.work_lock.lock();
-        self.work.broadcast();
-        self.work_lock.unlock();
+        self.work_lock.lockUncancelable(stream_io);
+        self.work.broadcast(stream_io);
+        self.work_lock.unlock(stream_io);
         for (self.workers) |t| t.join();
         self.allocator.free(self.workers);
         for (self.slots) |*sl| {
             var it = sl.arrays.iterator();
-            while (it.next()) |e| _ = mlx.mlx_array_free(e.value_ptr.*);
+            while (it.next()) |e| {
+                _ = mlx.mlx_array_free(e.value_ptr.*);
+                self.allocator.free(e.key_ptr.*);
+            }
             sl.arrays.deinit(self.allocator);
             var st = sl.staging.iterator();
-            while (st.next()) |e| self.allocator.free(e.value_ptr);
+            while (st.next()) |e| {
+                self.allocator.free(e.value_ptr.*);
+                self.allocator.free(e.key_ptr.*);
+            }
             sl.staging.deinit(self.allocator);
         }
         self.allocator.free(self.slots);
         self.template.deinit(self.allocator);
+        self.key_arena.deinit();
         self.plan.deinit(self.allocator);
         self.fd.close();
         self.allocator.free(self.path);
@@ -283,9 +340,9 @@ pub const BlockStreamer = struct {
     pub fn acquire(self: *BlockStreamer, block: u32) !void {
         if (block >= self.plan.by_block.len or self.plan.by_block[block].items.len == 0) return;
         const slot = try self.slotFor(block);
-        const t0 = std.time.nanoTimestamp();
+        var sw = io_util.Stopwatch.init(stream_io);
         slot.read_done.wait();
-        const waited: u64 = @intCast(std.time.nanoTimestamp() - t0);
+        const waited: u64 = sw.read();
         self.wait_ns += waited;
         self.bytes_read += self.slotBytesFor(block);
         slot.in_use = true;
@@ -339,11 +396,11 @@ pub const BlockStreamer = struct {
     fn scheduleRead(self: *BlockStreamer, block: u32, slot: *SlotArrays) void {
         slot.block = block;
         slot.read_done.reset();
-        self.work_lock.lock();
+        self.work_lock.lockUncancelable(stream_io);
         self.job_block = block;
         self.job_slot = slot;
-        self.work.broadcast();
-        self.work_lock.unlock();
+        self.work.broadcast(stream_io);
+        self.work_lock.unlock(stream_io);
     }
 
     fn queuePrefetch(self: *BlockStreamer, after: u32) void {
@@ -365,28 +422,29 @@ pub const BlockStreamer = struct {
 
     fn workerMain(self: *BlockStreamer) void {
         while (true) {
-            self.work_lock.lock();
-            while (self.job_slot == null and !self.shutdown) self.work.wait();
+            self.work_lock.lockUncancelable(stream_io);
+            while (self.job_slot == null and !self.shutdown) self.work.waitUncancelable(stream_io, &self.work_lock);
             if (self.shutdown and self.job_slot == null) {
-                self.work_lock.unlock();
+                self.work_lock.unlock(stream_io);
                 return;
             }
             const block = self.job_block.?;
             const slot = self.job_slot.?;
             self.job_block = null;
             self.job_slot = null;
-            self.work_lock.unlock();
+            self.work_lock.unlock(stream_io);
 
-            const t0 = std.time.nanoTimestamp();
-            self.readBlock(block, slot) catch |_| {};
-            self.read_ns += @intCast(std.time.nanoTimestamp() - t0);
+            var sw = io_util.Stopwatch.init(stream_io);
+            self.readBlock(block, slot) catch {};
+            self.read_ns += sw.read();
             slot.read_done.set();
         }
     }
 
     fn readBlock(self: *BlockStreamer, block: u32, slot: *SlotArrays) !void {
         for (self.plan.by_block[block].items) |t| {
-            const k = .{ t.part_path, t.param };
+            const k = try tensorKey(self.allocator, t.part_path, t.param);
+            defer self.allocator.free(k);
             const stage = slot.staging.get(k) orelse return error.DitStreamStaging;
             if (stage.len != t.spec.nbytes) return error.DitStreamStaging;
             var done: u64 = 0;
@@ -422,8 +480,7 @@ fn uploadBytes(arr: *mlx.mlx_array, bytes: []const u8, spec: TensorSpec, a: std.
     const copy = try a.alloc(u8, bytes.len);
     defer a.free(copy);
     @memcpy(copy, bytes);
-    var next = mlx.mlx_array_new();
-    try mlx.check(mlx.mlx_array_new_data(&next, copy.ptr, &shape, 2, dt, cs));
+    const next = mlx.mlx_array_new_data(copy.ptr, &shape, 2, dt);
     try mlx.check(mlx.mlx_array_eval(next));
     _ = mlx.mlx_array_free(arr.*);
     arr.* = next;
@@ -434,16 +491,16 @@ fn specsEqual(a: TensorSpec, b: TensorSpec) bool {
 }
 
 /// Evaluated zero quant linears for a streamed block before the first acquire.
-pub fn placeholderLinear(a: std.mem.Allocator, w: TensorSpec, sc: TensorSpec, bi: TensorSpec, in_features: u32, dtype: mlx.mlx_dtype, s: S) !MfLinear {
+pub fn placeholderLinear(_: std.mem.Allocator, w: TensorSpec, sc: TensorSpec, bi: TensorSpec, in_features: u32, dtype: mlx.mlx_dtype, s: S) !MfLinear {
     const w_cols: u32 = @intCast(w.shape[1]);
     const s_cols: u32 = @intCast(sc.shape[1]);
     const bits: u32 = @intCast(@divExact(32 * w_cols, in_features));
     const gs: u32 = @intCast(@divExact(in_features, s_cols));
-    const weight = try zerosForSpec(a, w, s);
+    const weight = try zerosForSpec(w, s);
     errdefer _ = mlx.mlx_array_free(weight);
-    const scales = try zerosForSpec(a, sc, s);
+    const scales = try zerosForSpec(sc, s);
     errdefer _ = mlx.mlx_array_free(scales);
-    const biases = try zerosForSpec(a, bi, s);
+    const biases = try zerosForSpec(bi, s);
     return .{
         .quantized = true,
         .w = weight,
@@ -455,12 +512,12 @@ pub fn placeholderLinear(a: std.mem.Allocator, w: TensorSpec, sc: TensorSpec, bi
     };
 }
 
-pub fn specFor(items: []const struct { part_path: []const u8, param: []const u8, spec: TensorSpec }, part: []const u8, param: []const u8) ?TensorSpec {
+pub fn specFor(items: []const StreamTensor, part: []const u8, param: []const u8) ?TensorSpec {
     for (items) |t| if (std.mem.eql(u8, t.part_path, part) and std.mem.eql(u8, t.param, param)) return t.spec;
     return null;
 }
 
-fn zerosForSpec(a: std.mem.Allocator, spec: TensorSpec, s: S) !mlx.mlx_array {
+fn zerosForSpec(spec: TensorSpec, stream: S) !mlx.mlx_array {
     const dt: mlx.mlx_dtype = switch (spec.dtype) {
         .u32 => .uint32,
         .bf16 => .bfloat16,
@@ -468,7 +525,7 @@ fn zerosForSpec(a: std.mem.Allocator, spec: TensorSpec, s: S) !mlx.mlx_array {
         .other => return error.DitStreamDtype,
     };
     var o = mlx.mlx_array_new();
-    try mlx.check(mlx.mlx_zeros(&o, &[_]c_int{ @intCast(spec.shape[0]), @intCast(spec.shape[1]) }, 2, dt, s));
+    try mlx.check(mlx.mlx_zeros(&o, &[_]c_int{ @intCast(spec.shape[0]), @intCast(spec.shape[1]) }, 2, dt, stream));
     try mlx.check(mlx.mlx_array_eval(o));
     return o;
 }
