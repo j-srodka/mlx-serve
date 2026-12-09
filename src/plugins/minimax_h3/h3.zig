@@ -3221,7 +3221,12 @@ pub const Model = struct {
             const mo = if (self.ablate == .mlp) try contig(m2, s) else try self.mlpMaybeAne(&b.mlp, m2, bi, s);
             defer _ = mlx.mlx_array_free(mo);
             pend = PendingGate.init(mo, mods[5]);
-            if (tr_on and bi == 3) try tr_state.enterAfterBlock3(h, self.tr_plan.?, a, s);
+            if (tr_on and bi == 3) {
+                const before: u32 = @intCast(mlx.getShape(h.*)[0]);
+                try tr_state.enterAfterBlock3(h, self.tr_plan.?, a, s);
+                const after: u32 = @intCast(mlx.getShape(h.*)[0]);
+                if (after < before) log.info("[minimax-h3] token_reduction rows={d}->{d}\n", .{ before, after });
+            }
         }
         try applyPending(h, &pend, runs, a, s);
     }
@@ -6323,6 +6328,9 @@ fn generateOne(
         defer if (tr_plan_owned) |*pl| pl.deinit(allocator);
         model.tr_plan = if (tr_plan_owned) |*pl| pl else null;
         defer model.tr_plan = null;
+        if (tr_plan_owned) |pl| {
+            log.info("[minimax-h3] token_reduction plan rows={d}->{d}\n", .{ pl.full_rows, pl.reduced_rows });
+        }
 
         var bcast_reused: u32 = 0;
 
@@ -8523,6 +8531,17 @@ test "minimax h3: ref2va block layout matches the reference" {
         try testing.expectEqual(SegmentKind.audio, layout.audioSegment().kind);
         try testing.expectEqual(layout.seq_len, layout.videoSegment().end);
     }
+}
+
+test "minimax h3: token reduction pairs 864x480 fox layout" {
+    const a = testing.allocator;
+    var layout = try PackedLayout.init(a, 512, 17, 30, 54, 93, &.{}, 56);
+    defer layout.deinit();
+    const lin = layout.tokenReductionLayoutInput() orelse return error.TestExpectedError;
+    try testing.expectEqual(layout.seq_len, lin.video_target_start + lin.video_rows);
+    var plan = (try tr_mod.planFromLayout(a, lin)) orelse return error.TestExpectedError;
+    defer plan.deinit(a);
+    try testing.expect(plan.reduced_rows < plan.full_rows);
 }
 
 test "minimax h3: timestep plan assigns modulation rows" {
