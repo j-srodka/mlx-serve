@@ -1,81 +1,98 @@
-# H3 speed report (updated 2026-12-08)
+# H3 speed report (updated 2026-12-09)
 
-Worktree: `/Users/jsrodka/Github/mlx-serve-speed`. Owner guardrails: serialization (no build during render; one render at a time), Splash policy for req 14, token gate for 7/9, ~40 GiB free for resident arms.
+Worktree: `/Users/jsrodka/Github/mlx-serve-speed`. Owner guardrails: no parent merge/push; one GPU render at a time; Splash untouched; preflight floor **30 GiB** for resident/streamed arms.
 
-## Render queue status
+## Parked — token reduction (2026-12-09 round 3)
 
-| Req | Branch (expected) | Run? | Peak RSS | Key timing | Blocker / notes |
-|-----|-------------------|------|----------|------------|-----------------|
-| 10 | `h3-speed/base` | **partial / not finished** | not recorded | steps 1–5 ≈ 13.6–14.9 s each (log); aborted before step 6 | Retry **blocked** (`approx_free_gib` 33.6 &lt; 38) |
-| 12 | `h3-speed/base` | **skipped** | — | — | Memory preflight; need 10 first |
-| 11 | `h3-speed/block-streaming` | **skipped** | — | — | Need baseline 10; memory |
-| 13 | `h3-speed/block-streaming` | **skipped** | — | — | Need baseline 12 |
-| 14 | `h3-speed/block-streaming` | **skipped** | — | — | Splash not listening on :8000 (did not start Splash) |
-| 15 | `h3-speed/block-streaming` | **skipped** | — | — | After 11; not started |
-| 1 | `h3-speed/decode-progress` | **skipped** | — | — | Memory |
-| 2, 3 | `h3-speed/layers` | **skipped** | — | — | Memory |
-| 5 | `h3-speed/layers` | **skipped** | — | — | Need baseline 10 |
-| 7 | `h3-speed/token-reduction` | **skipped** | — | — | Token gate green; blocked until baselines 10/12 complete |
-| 9 | `h3-speed/token-reduction` | **skipped** | — | — | Same as 7 |
-| 16–19 | `h3-speed/facts` | **skipped** | — | — | Memory |
+No further token-reduction renders or debugging this round.
 
-**Current worktree branch:** `h3-speed/token-reduction` @ `73bf808`.
+**Proven:** pairing engages. Logs show `token_reduction plan rows=7099->3784` and `token_reduction rows=7099->3784` (M < N) on the 864×480 fox body.
 
-**Binary:** `zig-out/bin/mlx-serve` last linked on `h3-speed/block-streaming` tree (54.8 MB); must rebuild per branch before renders.
+**Break:** req 7 dies at block 4 entry with MLX `broadcast_shapes` `(3570,5376)` vs `(6885,5376)`. 6885 is the full video row count; 3570 is the pooled video row count (3784 reduced sequence minus the unpooled text/audio prefix). The WIP (fold the block-3 MLP gate before the pool, rebuild `row_mod` / modulation runs, gather reduced RoPE) does not clear it.
+
+**Best guess:** a video-segment activation still sized from `PackedLayout`'s full video span (patch residual, or the next block's gate/norm add) is combined with the pooled hidden's video rows. The mismatch is video-only, not the full 7099-row sequence.
+
+## Follow-up after cursor-next build (same day)
+
+### Part 2 — req **11** (block-streaming-review binary)
+
+| Field | Value |
+|-------|--------|
+| Branch (binary) | `h3-speed/block-streaming-review` @ `6d71f147` (built before render) |
+| Preflight | `approx_free_gib=32.3` |
+| Body | `reports/h3-speed/bodies/req11.json` — 864×480, `dit_streaming: true`, `MLX_SERVE_H3_RESIDENT=0` |
+| **Verdict** | **OK** |
+
+- Peak RSS **5.67 GiB**; mean step **~14.69 s** (6 steps); swap Δ **0**
+- Log: `dit stream: 50 blocks, 0.38 GiB/slot x 3`; `114.40 GiB read`
+- Stills `reports/h3-speed/stream/11-stills/{first,middle,last}.png` **byte-identical** to `reports/h3-speed/baselines/864-stills/` (SSE RGB hash matches prior streamed 864 run `b976b4dc…`)
+- Artifacts: `reports/h3-speed/stream/11-*`
+
+### Part 1 — req **7** (token-reduction, post-fix attempt)
+
+Uncommitted WIP on `h3-speed/token-reduction` in `h3.zig`: fold block-3 MLP gate before pool; `modRunsReduced` + `buildRowModReduced`; gathered `buildReducedRope` (h3c-style).
+
+| Attempt | Result |
+|---------|--------|
+| `d68f7729` (subagent) | Fail `(3570,5376)` vs `(6885,5376)` after first `rows=7099→3784` |
+| WIP rebuild #1 | Fail: apply MLP pending + row_mod; rope slice axis bug |
+| WIP rebuild #2 | Fail: same `(6885,5376)` vs `(3570,5376)` at block 4 entry (6885 = full `video_rows`; 3570 = reduced video only) |
+
+**Verdict: still FAIL** — one retry this session; no PSNR. Needs layout/video-segment awareness after pairing (not only row_mod + rope). Tests: `zig build check` pass; filter `token reduction pairs` **23/23** (includes `modRunsReduced` bar).
+
+---
+
+## Part 1 — token-reduction smoke (original subagent run)
+
+| Field | Value |
+|-------|--------|
+| Branch | `h3-speed/token-reduction` @ `d68f7729` |
+| Preflight | `approx_free_gib=32.9` |
+| Body | `reports/h3-speed/bodies/req7.json` — resident, `token_reduction: true` |
+| **Verdict** | **FAIL** |
+
+```
+[minimax-h3] token_reduction plan rows=7099->3784
+[minimax-h3] token_reduction rows=7099->3784
+[mlx] [broadcast_shapes] Shapes (3570,5376) and (6885,5376) cannot be broadcast.
+```
+
+---
+
+## Part 2 — streaming review branch
+
+| Field | Value |
+|-------|--------|
+| Branch | `h3-speed/block-streaming-review` from `h3-speed/base`, src-only, no `lib/` symlinks |
+| Commit | `6d71f147` |
+| `zig build check` | pass |
+| Focused admission/stream tests | **23/23** |
+| Full `zig build test` | not completed in subagent window; focused filter green |
+
+Review fixes 2–12 + pack refusals: see subagent table in git message / prior advisor doc.
+
+---
 
 ## Summary table (ideas)
 
-| # | Idea | Status | Speed change | Memory change | Quality verdict | Recommend merge? |
-|---|------|--------|--------------|---------------|-----------------|------------------|
-| 4 | DiT block streaming | built, **unmeasured** | — | unproven | — | no |
-| 1 | Decode progress | built, **no render** | — | — | — | pending render |
-| 2 | Layers | built, **no render** | — | bill scaled (unit) | — | no |
-| 3 | Token reduction | MLX paired, **test gate green** | — | — | — | no (need 7/9 renders) |
-| 5 | Facts | built (unit), **no GPU repeatability** | — | — | — | optional |
+| # | Idea | Status | Speed | Memory | Quality | Merge? |
+|---|------|--------|-------|--------|---------|--------|
+| 3 | Token reduction | req **7 fail** (WIP geometry; 6885 vs 3570 rows) | — | — | — | no |
+| 4 | DiT block streaming | review branch; **req 11 ok** ~14.7 s/step | ~1.1× prior stream | **5.67 GiB** RSS | stills = baseline | no |
+| 1 | Decode progress | prior GPU ok @ 864 (queue) | ~1.06× | — | byte-identical | pending |
+| 2 | Layers | prior 416 ok (queue) | 1.43× | lower RSS | byte-identical | no |
+| 5 | Facts | prior 864 stills ok (queue) | slight win | — | vs baseline | optional |
 
-## Item 3: token reduction (gate for 7 / 9)
+## Render queue (7 / 9 / 11)
 
-- HEAD: `2b032a77` feat(h3): MLX horizontal token pairing for token_reduction (replaces hooks-only `11476bcb`).
-- `59668ed5`: not in this worktree history.
-- **Gate this session** (no server running):
-  - `zig build check` on `h3-speed/token-reduction`: **pass**
-  - `zig build test -Doptimize=ReleaseFast -Dtest-filter="token reduction"`: **75/75 passed** (fixed `restore parent maps pair siblings`: `LayoutInput` had `video_rows=8` vs latent grid implying 16 rows; `.?` on null plan crashed as SEGV under ReleaseFast)
-- **Requests 7 and 9 not run** — token tests green; still blocked until **baselines 10 and 12** finish and memory ≥ 38 GiB.
+| Req | Branch | Status |
+|-----|--------|--------|
+| 7 | `token-reduction` | **fail** (see above) |
+| 9 | `token-reduction` | not run |
+| 11 | `block-streaming-review` | **ok** (this follow-up) |
 
-## Item 4: block streaming (unchanged from prior doc)
+## Open items
 
-- Branch: `h3-speed/block-streaming` @ `e201a81c` (see git for tip if docs commit ahead).
-- No streamed GPU renders this session (blocked on baselines + memory).
-
-## Preflight / memory
-
-- Resident renders use `reports/h3-speed/preflight.sh` (Splash off, port 8097 clear, ≥ 38 GiB approximate free+inactive).
-- Repeated reads: **~33–35 GiB** available on ~48 GiB machine — **below 40 GiB guardrail**, so no new resident load started after abort.
-
-## Skips log
-
-| Req | Reason |
-|-----|--------|
-| 10 (retry) | Insufficient free memory (~33–35 GiB &lt; 38 GiB threshold) |
-| 12–6, 1–5, 16–19 | Same memory gate and/or dependency on unfinished 10/12 |
-| 14 | Splash not resident on :8000 |
-| 7, 9 | Baselines 10/12 incomplete + memory gate |
-
-## Open blocker for parent
-
-1. Free **~40 GiB** (quit Splash if ever started elsewhere, heavy apps) and re-run **REQUEST 10** on `h3-speed/base` (full rebuild), then 12, then block-streaming arms.
-2. Token reduction test gate is green; run 7/9 after baselines 10/12.
-3. For **REQUEST 14**, leave Splash up on :8000 before that render only.
-
-Prior engineering notes (Sema, branch SHAs, facts/layers/decode-progress detail) remain valid below unchanged sections from earlier report pass where not contradicted above.
-
-## Branch SHAs (reference)
-
-| Branch | HEAD |
-|--------|------|
-| `h3-speed/block-streaming` | `e201a81c` (+ docs commits possible) |
-| `h3-speed/layers` | `264633df` |
-| `h3-speed/token-reduction` | `73bf808` |
-| `h3-speed/decode-progress` | `79caf7b1` |
-| `h3-speed/facts` | `72334943` |
-| `h3-speed/base` | `295ca209` |
+1. Token reduction: align **video-segment** tensors (6885-row) with pooled sequence (3784 / 3570 video) through block 4+; re-run req **7** once.
+2. Optional: full `zig build test -Doptimize=ReleaseFast` on `block-streaming-review` when RAM idle; paste total pass count here.
+3. Commit or cherry-pick review branch + token WIP per owner (no merge/push per plan).

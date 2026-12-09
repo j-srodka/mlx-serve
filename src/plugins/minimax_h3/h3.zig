@@ -1952,6 +1952,78 @@ fn buildRowMod(a: std.mem.Allocator, seq: u32, runs: []const ModRun) !mlx.mlx_ar
     return mlx.mlx_array_new_data(rows.ptr, &shape, 1, .int32);
 }
 
+fn modRowForFullRow(runs: []const ModRun, full_row: u32) u32 {
+    for (runs) |r| {
+        if (full_row >= r.start and full_row < r.end) return r.mod_row;
+    }
+    return 0;
+}
+
+/// Per reduced row, the modulation row of its pooled source (h3c `reduced_row_maps`).
+fn buildRowModReduced(a: std.mem.Allocator, plan: *const tr_mod.Plan, runs: []const ModRun) !mlx.mlx_array {
+    const seq = plan.reduced_rows;
+    const rows = try a.alloc(i32, seq);
+    defer a.free(rows);
+    for (0..seq) |ri| rows[ri] = @intCast(modRowForFullRow(runs, plan.pairs_first[ri]));
+    const shape = [_]c_int{@intCast(seq)};
+    return mlx.mlx_array_new_data(rows.ptr, &shape, 1, .int32);
+}
+
+/// One sequence index from rope cos/sin (axis 1 when `[1, S, 1, half]`).
+fn sliceRopeSeqRow(x: mlx.mlx_array, row: c_int, s: S) !mlx.mlx_array {
+    const shp = mlx.getShape(x);
+    const seq_ax: usize = if (shp.len == 4) 1 else 0;
+    var start: [8]c_int = @splat(0);
+    var stop: [8]c_int = undefined;
+    var step: [8]c_int = @splat(1);
+    for (shp, 0..) |d, i| stop[i] = @intCast(d);
+    start[seq_ax] = row;
+    stop[seq_ax] = row + 1;
+    var o = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(o);
+    try mlx.check(mlx.mlx_slice(&o, x, &start, shp.len, &stop, shp.len, &step, shp.len, s));
+    return contig(o, s);
+}
+
+/// Gather rotary tables along pooled rows (h3c `reduced_rope_*`, not a head prefix).
+fn buildReducedRope(a: std.mem.Allocator, full: RopeTables, plan: *const tr_mod.Plan, s: S) !RopeTables {
+    var cos_parts: std.ArrayList(mlx.mlx_array) = .empty;
+    defer {
+        for (cos_parts.items) |p| _ = mlx.mlx_array_free(p);
+        cos_parts.deinit(a);
+    }
+    var sin_parts: std.ArrayList(mlx.mlx_array) = .empty;
+    defer {
+        for (sin_parts.items) |p| _ = mlx.mlx_array_free(p);
+        sin_parts.deinit(a);
+    }
+    for (0..plan.reduced_rows) |ri| {
+        const fr: c_int = @intCast(plan.pairs_first[ri]);
+        try cos_parts.append(a, try sliceRopeSeqRow(full.cos, fr, s));
+        try sin_parts.append(a, try sliceRopeSeqRow(full.sin, fr, s));
+    }
+    const seq_ax: c_int = if (mlx.getShape(full.cos).len == 4) 1 else 0;
+    return .{
+        .cos = try concat(cos_parts.items, seq_ax, s),
+        .sin = try concat(sin_parts.items, seq_ax, s),
+    };
+}
+
+/// Contiguous runs over `plan.reduced_rows` for `modGate` / `modScaleShift` after pairing.
+fn modRunsReduced(a: std.mem.Allocator, plan: *const tr_mod.Plan, runs: []const ModRun) ![]ModRun {
+    var list: std.ArrayList(ModRun) = .empty;
+    errdefer list.deinit(a);
+    var row: u32 = 0;
+    while (row < plan.reduced_rows) {
+        const mr = modRowForFullRow(runs, plan.pairs_first[row]);
+        var end = row + 1;
+        while (end < plan.reduced_rows and modRowForFullRow(runs, plan.pairs_first[end]) == mr) : (end += 1) {}
+        try list.append(a, .{ .start = row, .end = end, .mod_row = mr });
+        row = end;
+    }
+    return try list.toOwnedSlice(a);
+}
+
 /// `h += pending` by the chain (`modGate`); the fallback for anything that is not the fused seam.
 fn applyPending(h: *mlx.mlx_array, pend: *?PendingGate, runs: []const ModRun, a: std.mem.Allocator, s: S) !void {
     var p = pend.* orelse return;
@@ -3163,15 +3235,35 @@ pub const Model = struct {
         };
         const eps_a = mlx.mlx_array_new_float(cfg.norm_eps);
         defer _ = mlx.mlx_array_free(eps_a);
-        const fused: ?FusedMod = if (row_mod.ctx != null) .{ .row_mod = row_mod, .eps = eps_a } else null;
+        var fused: ?FusedMod = if (row_mod.ctx != null) .{ .row_mod = row_mod, .eps = eps_a } else null;
 
         var tr_state: tr_mod.State = .{};
         defer tr_state.deinit();
         const tr_on = self.tr_denoise != null and self.tr_plan != null and self.split == null and self.vsa == null;
         const restore_bi = if (self.tr_denoise) |td| tr_mod.restoreBlockIndex(td.step, td.steps) else 0;
+        var runs_active: []const ModRun = runs;
+        var reduced_runs_owned: ?[]ModRun = null;
+        defer if (reduced_runs_owned) |rs| a.free(rs);
+        var active_rope = rope;
+        var paired_rope: ?RopeTables = null;
+        defer if (paired_rope) |*r| r.deinit();
 
         for (self.blocks, 0..) |*b, bi| {
-            if (tr_on and tr_state.paired and bi == restore_bi) try tr_state.leaveBeforeRestore(h, self.tr_plan.?, a, s);
+            if (tr_on and tr_state.paired and bi == restore_bi) {
+                try tr_state.leaveBeforeRestore(h, self.tr_plan.?, a, s);
+                if (reduced_runs_owned) |rs| {
+                    a.free(rs);
+                    reduced_runs_owned = null;
+                }
+                runs_active = runs;
+                if (fused) |*f| {
+                    _ = mlx.mlx_array_free(f.row_mod);
+                    f.row_mod = try buildRowMod(a, @intCast(mlx.getShape(h.*)[0]), runs);
+                }
+                if (paired_rope) |*r| r.deinit();
+                paired_rope = null;
+                active_rope = rope;
+            }
             var mods: [6]mlx.mlx_array = undefined;
             var mods_owned = true;
             if (self.ablate == .adaln) {
@@ -3196,16 +3288,16 @@ pub const Model = struct {
             var at_owned = true;
             const cacheable = attn_bcast != null and self.ablate == .none;
             if (cacheable and !attn_refresh and attn_bcast.?.blocks[bi].ctx != null) {
-                try applyPending(h, &pend, runs, a, s);
+                try applyPending(h, &pend, runs_active, a, s);
                 at = attn_bcast.?.blocks[bi];
                 at_owned = false;
             } else {
-                const m1 = try gateNormMod(h, &pend, b.norm1, mods[0], mods[1], fused, runs, a, cfg.norm_eps, s);
+                const m1 = try gateNormMod(h, &pend, b.norm1, mods[0], mods[1], fused, runs_active, a, cfg.norm_eps, s);
                 defer _ = mlx.mlx_array_free(m1);
                 // A row split's attention reads gathered keys, so it stays dense.
                 const lay = if (self.split == null) layout else null;
                 const spec: ?*const h3_vsa.Plan = if (self.vsa != null and lay != null and self.ablate == .none) self.vsa.? else null;
-                at = if (self.ablate == .attn) try contig(m1, s) else try attnForward(&b.attn, m1, cfg, rope, self.ablate, spec, self.split, s);
+                at = if (self.ablate == .attn) try contig(m1, s) else try attnForward(&b.attn, m1, cfg, active_rope, self.ablate, spec, self.split, s);
                 if (cacheable) {
                     if (attn_bcast.?.blocks[bi].ctx != null) _ = mlx.mlx_array_free(attn_bcast.?.blocks[bi]);
                     attn_bcast.?.blocks[bi] = at;
@@ -3216,19 +3308,31 @@ pub const Model = struct {
                 _ = mlx.mlx_array_free(at);
             };
             pend = PendingGate.init(at, mods[2]);
-            const m2 = try gateNormMod(h, &pend, b.norm2, mods[3], mods[4], fused, runs, a, cfg.norm_eps, s);
+            const m2 = try gateNormMod(h, &pend, b.norm2, mods[3], mods[4], fused, runs_active, a, cfg.norm_eps, s);
             defer _ = mlx.mlx_array_free(m2);
             const mo = if (self.ablate == .mlp) try contig(m2, s) else try self.mlpMaybeAne(&b.mlp, m2, bi, s);
             defer _ = mlx.mlx_array_free(mo);
             pend = PendingGate.init(mo, mods[5]);
             if (tr_on and bi == 3) {
+                try applyPending(h, &pend, runs_active, a, s);
                 const before: u32 = @intCast(mlx.getShape(h.*)[0]);
                 try tr_state.enterAfterBlock3(h, self.tr_plan.?, a, s);
                 const after: u32 = @intCast(mlx.getShape(h.*)[0]);
-                if (after < before) log.info("[minimax-h3] token_reduction rows={d}->{d}\n", .{ before, after });
+                if (after < before) {
+                    log.info("[minimax-h3] token_reduction rows={d}->{d}\n", .{ before, after });
+                    reduced_runs_owned = try modRunsReduced(a, self.tr_plan.?, runs);
+                    runs_active = reduced_runs_owned.?;
+                    if (fused) |*f| {
+                        _ = mlx.mlx_array_free(f.row_mod);
+                        f.row_mod = try buildRowModReduced(a, self.tr_plan.?, runs);
+                    }
+                    if (paired_rope) |*r| r.deinit();
+                    paired_rope = try buildReducedRope(a, rope, self.tr_plan.?, s);
+                    active_rope = paired_rope.?;
+                }
             }
         }
-        try applyPending(h, &pend, runs, a, s);
+        try applyPending(h, &pend, runs_active, a, s);
     }
 
     fn finalHead(self: *const Model, h: mlx.mlx_array, shift: mlx.mlx_array, scale: mlx.mlx_array, seg: Segment, row: u32, w: mlx.mlx_array, b: mlx.mlx_array, s: S) !mlx.mlx_array {
@@ -8542,6 +8646,12 @@ test "minimax h3: token reduction pairs 864x480 fox layout" {
     var plan = (try tr_mod.planFromLayout(a, lin)) orelse return error.TestExpectedError;
     defer plan.deinit(a);
     try testing.expect(plan.reduced_rows < plan.full_rows);
+    var tp = try buildTimestepPlan(a, &layout, 0.5, SIGMA_SHIFT_VIDEO, SIGMA_SHIFT_AUDIO, .{}, null);
+    defer tp.deinit();
+    const reduced = try modRunsReduced(a, &plan, tp.runs);
+    defer a.free(reduced);
+    try testing.expect(reduced.len > 0);
+    try testing.expectEqual(plan.reduced_rows, reduced[reduced.len - 1].end);
 }
 
 test "minimax h3: timestep plan assigns modulation rows" {
