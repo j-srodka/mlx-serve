@@ -1,60 +1,68 @@
 # H3 speed report (updated 2026-12-08)
 
+Worktree: `/Users/jsrodka/Github/mlx-serve-speed`. Base `h3-speed/base` @ `295ca209`. No GPU renders this session.
+
 ## Summary table
 
 | # | Idea | Status | Speed change | Memory change | Quality verdict | Recommend merge? |
 |---|------|--------|--------------|---------------|-----------------|------------------|
-| 4 | DiT block streaming | built (gaps) | — | unproven | — | no |
+| 4 | DiT block streaming + TE layers | built | — | unproven | — | no |
 | 1 | Decode-chunk progress | built | — | — | — | pending render |
-| 2 | Fewer layers | partial | — | unproven | — | no |
+| 2 | Fewer layers | built (wire) | — | bill scaled | — | no |
 | 3 | Token reduction | partial | — | — | — | no |
 | 5 | Facts | built (tests) | — | — | — | optional |
 
-Worktree: `/Users/jsrodka/Github/mlx-serve-speed`. Base `h3-speed/base` @ `295ca209`.
+## Tests (this session)
 
-## Item 4: stream DiT blocks
+| Command | Result |
+|---------|--------|
+| `zig build check` on `h3-speed/block-streaming` | **pass** (Sema); final link/test shard still hits missing `mlx/c/private/array.h` in expert-stream C++ shim |
+| `zig build check` on `h3-speed/layers` | **pass** (Sema); same kit/shim noise on `zig build test` link |
+| `zig build check` on `h3-speed/token-reduction` | **pass** (Sema) |
+| `zig build test -Doptimize=ReleaseFast -Dtest-filter="te stream"` | **35/35 passed** (filtered); kit WriteFile step failed afterward |
+| `zig build test -Doptimize=ReleaseFast -Dtest-filter="token reduction"` | filtered tests run; kit step failed (same shim) |
+| `dit stream` / `admission` in-file tests | compile via check; not re-counted green in isolation |
 
-- Branch / commit: `h3-speed/block-streaming` @ `4bbf579f` (feature `df51bfb3`)
-- What changed: `dit_stream.zig`, `admission.zig`, `h3.zig` (`loadDitStreaming`, `runBlocks` acquire/release), `plugin.zig` (`dit_streaming`, `admission_only`, w8a8 refusal), `sdk/weights/load.zig` skip callback
-- Tests: `zig build check` **pass** on block-streaming after `4bbf579f`. `zig build test -Doptimize=ReleaseFast -Dtest-filter="dit stream"` **failed** (C++ expert-stream shim / kit step, not dit tests). In-file dit_stream tests **not verified green**.
-- Renders: none (requests 10–15 need user yes)
-- Numbers: none
-- Quality: n/a
-- Risks: no TE layer streaming yet; `@constCast` for streamer; `4bbf579f` includes worktree `lib/*` symlink churn — review before merge
-- Recommendation: do not merge until TE streaming + parity + approved memory render
-- H3 Timeline: document `dit_streaming` / `admission_only` JSON fields; show admission verdict
-- Open questions: proceed with TE layer streaming next?
+Parent repo untouched (no symlink test workaround).
+
+## Item 4: stream DiT blocks + TE layers
+
+- Branch: `h3-speed/block-streaming` @ **`e201a81c`**
+- What changed (since `ea5845d`): `te_stream.zig` (layer skip filter, `maxLayerBytes`); TE `loadEmbedOnly` + per-layer load in `encodeItemsOpt` when `dit_streaming`; admission on every `dit_streaming` generate (`busy` / `cannot` before load); admission JSON unit test
+- Memory: encode path no longer loads all 50 TE layers when streaming (one layer per forward); vision still loads tower when needed
+- Gaps: no GPU peak proof; DiT block forward parity test still header/plan only
+- Recommendation: memory render + in-file tests green on a machine with working kit MLX private headers
 
 ## Item 1: decode-chunk progress
 
-- Branch / commit: `h3-speed/decode-progress` @ `79caf7b1`
-- What changed: `vae.zig` `DecodeProgress`; `h3.zig` passes progress into decode
-- Tests: unit test in `vae.zig` (event ordering plan); **not re-run** this session on branch
-- Renders: request 1 not run
-- Recommendation: merge candidate after one approved short render with progress lines
-- H3 Timeline: "Finishing video…" from `Decoding video` steps (out of scope here)
+- Branch: `h3-speed/decode-progress` @ **`79caf7b1`**
+- Unchanged this session
+- Recommendation: one short render with decode progress lines
 
 ## Item 2: fewer layers
 
-- Branch / commit: `h3-speed/layers` @ `eac3efad`
-- What changed: `geometry.zig` only (`activeDitBlocks`, refusals, tests)
-- Tests: geometry tests **not run** this session
-- Renders: 2–5 not run; load-only memory not measured
-- Recommendation: do not merge — plugin/load path missing; report note: speed not memory win by itself
-- Open questions: implement `layers` field + `MLX_SERVE_H3_LOAD_ONLY` next?
+- Branch: `h3-speed/layers` @ **`264633df`**
+- What changed: `layers` JSON field; gate scores in `precomputeAdaln`; `block_mask` skip in `runBlocks` / `evalWeights`; dropped `BlockW` deinit; `ditBillForLayers`; `MLX_SERVE_H3_LOAD_ONLY` + `H3LoadOnly` early exit; geometry `activeDitBlocks` @ `eac3efad`
+- Recommendation: load-only memory A/B before merge; quality A/B at 45 layers
 
 ## Item 3: token reduction
 
-- Branch / commit: `h3-speed/token-reduction` @ `5c6ae261`
-- What changed: `token_reduction.zig` refusals + contract unit tests; **no** `runBlocks` forward
-- Tests: **not run** (module not imported by test root)
-- Renders: 7–9 not run
-- Recommendation: do not merge
+- Branch: `h3-speed/token-reduction` @ **`11476bcb`**
+- What changed: plugin `token_reduction` + refusals; `tr_denoise` step context; `runBlocks` enter after block 3 / leave at `restoreBlockIndex`; NOTICE helmstudio; `token_reduction.zig` imported from `h3.zig`
+- Gaps: **no MLX horizontal pair/unpair yet** — hooks only; `layers` field parsed for refusal but not wired to mask on this branch
+- Recommendation: implement tensor pairing before any speed claim
 
 ## Item 5: facts
 
-- Branch / commit: `h3-speed/facts` @ `72334943`
-- What changed: Keyframe comment; `temporalShape(240→243)`; `h3cPeakGib` comparison; audio ref guards
-- Tests: **not run** this session on facts branch
-- Renders: 16–19 not run (repeatability needs GPU)
-- Recommendation: low-risk; run filtered tests then optional merge
+- Branch: `h3-speed/facts` @ **`72334943`**
+- Unchanged this session
+
+## Branch SHAs
+
+| Branch | HEAD |
+|--------|------|
+| `h3-speed/block-streaming` | `e201a81c` |
+| `h3-speed/layers` | `264633df` |
+| `h3-speed/token-reduction` | `11476bcb` |
+| `h3-speed/decode-progress` | `79caf7b1` |
+| `h3-speed/facts` | `72334943` |
