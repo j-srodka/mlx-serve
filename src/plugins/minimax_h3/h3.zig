@@ -40,6 +40,8 @@ const int8_attn = @import("../../sdk/blocks/dit/int8_attn.zig");
 const h3_glue = @import("glue.zig");
 const h3_split = @import("cluster.zig");
 const h3_vsa = @import("vsa.zig");
+const dit_stream_mod = @import("dit_stream.zig");
+const admission_mod = @import("admission.zig");
 const add_norm = @import("../../sdk/blocks/norms/add_norm.zig");
 const ane = @import("../../sdk/ane/offload.zig");
 const gen_sse = @import("../../sdk/media/progress.zig");
@@ -1307,6 +1309,26 @@ const AttnW = struct {
         self.out.deinit();
         if (self.gate) |*g| g.deinit();
     }
+
+    fn loadStreamed(w: *const Weights, a: std.mem.Allocator, prefix: []const u8, cfg: Config, dt: mlx.mlx_dtype, s: S, st: []const struct { part_path: []const u8, param: []const u8, spec: dit_stream_mod.TensorSpec }) !AttnW {
+        _ = w;
+        const qw = dit_stream_mod.specFor(st, "attn.qkv_proj", "weight") orelse return error.DitStreamPlan;
+        const qs = dit_stream_mod.specFor(st, "attn.qkv_proj", "scales") orelse return error.DitStreamPlan;
+        const qb = dit_stream_mod.specFor(st, "attn.qkv_proj", "biases") orelse return error.DitStreamPlan;
+        const ow = dit_stream_mod.specFor(st, "attn.out_proj", "weight") orelse return error.DitStreamPlan;
+        const os = dit_stream_mod.specFor(st, "attn.out_proj", "scales") orelse return error.DitStreamPlan;
+        const ob = dit_stream_mod.specFor(st, "attn.out_proj", "biases") orelse return error.DitStreamPlan;
+        var qkv = try dit_stream_mod.placeholderLinear(a, qw, qs, qb, cfg.hidden_size, dt, s);
+        errdefer qkv.deinit();
+        var out_l = try dit_stream_mod.placeholderLinear(a, ow, os, ob, cfg.innerDim(), dt, s);
+        errdefer out_l.deinit();
+        return .{
+            .qkv = .{ .fused = qkv },
+            .q_norm = try ownWeightAs(w, a, prefix, ".q_norm.weight", dt, s),
+            .k_norm = try ownWeightAs(w, a, prefix, ".k_norm.weight", dt, s),
+            .out = .{ .full = out_l },
+        };
+    }
 };
 
 const MlpW = struct {
@@ -1334,6 +1356,21 @@ const MlpW = struct {
     fn deinit(self: *MlpW) void {
         self.fc1.deinit();
         self.fc2.deinit();
+    }
+
+    fn loadStreamed(w: *const Weights, a: std.mem.Allocator, prefix: []const u8, cfg: Config, dt: mlx.mlx_dtype, s: S, st: []const struct { part_path: []const u8, param: []const u8, spec: dit_stream_mod.TensorSpec }) !MlpW {
+        _ = w;
+        const f1w = dit_stream_mod.specFor(st, "mlp.fc1", "weight") orelse return error.DitStreamPlan;
+        const f1s = dit_stream_mod.specFor(st, "mlp.fc1", "scales") orelse return error.DitStreamPlan;
+        const f1b = dit_stream_mod.specFor(st, "mlp.fc1", "biases") orelse return error.DitStreamPlan;
+        const f2w = dit_stream_mod.specFor(st, "mlp.fc2", "weight") orelse return error.DitStreamPlan;
+        const f2s = dit_stream_mod.specFor(st, "mlp.fc2", "scales") orelse return error.DitStreamPlan;
+        const f2b = dit_stream_mod.specFor(st, "mlp.fc2", "biases") orelse return error.DitStreamPlan;
+        var fc1 = try dit_stream_mod.placeholderLinear(a, f1w, f1s, f1b, cfg.hidden_size, dt, s);
+        errdefer fc1.deinit();
+        var fc2 = try dit_stream_mod.placeholderLinear(a, f2w, f2s, f2b, cfg.ffn_hidden_size, dt, s);
+        errdefer fc2.deinit();
+        return .{ .fc1 = .{ .full = fc1 }, .fc2 = .{ .full = fc2 } };
     }
 };
 
@@ -1535,7 +1572,7 @@ const BlockW = struct {
     /// `Model.adaln_tables` and released the 260M-param weight.
     adaln: ?AdalnW,
 
-    fn load(w: *const Weights, a: std.mem.Allocator, idx: u32, cfg: Config, dt: mlx.mlx_dtype, s: S) !BlockW {
+    fn load(w: *const Weights, a: std.mem.Allocator, idx: u32, cfg: Config, dt: mlx.mlx_dtype, s: S, stream_tensors: ?[]const struct { part_path: []const u8, param: []const u8, spec: dit_stream_mod.TensorSpec }) !BlockW {
         const pfx = try std.fmt.allocPrint(a, "blocks.{d}", .{idx});
         defer a.free(pfx);
         const attn_p = try std.fmt.allocPrint(a, "{s}.attn", .{pfx});
@@ -1547,8 +1584,8 @@ const BlockW = struct {
         var r: BlockW = .{
             .norm1 = try ownWeightAs(w, a, pfx, ".norm1.weight", dt, s),
             .norm2 = try ownWeightAs(w, a, pfx, ".norm2.weight", dt, s),
-            .attn = try AttnW.load(w, a, attn_p, cfg, dt, s),
-            .mlp = try MlpW.load(w, a, mlp_p, cfg, dt, s),
+            .attn = if (stream_tensors) |st| try AttnW.loadStreamed(w, a, attn_p, cfg, dt, s, st) else try AttnW.load(w, a, attn_p, cfg, dt, s),
+            .mlp = if (stream_tensors) |st| try MlpW.loadStreamed(w, a, mlp_p, cfg, dt, s, st) else try MlpW.load(w, a, mlp_p, cfg, dt, s),
             .adaln = try AdalnW.load(w, a, adaln_p, cfg, 6, 3, dt, s),
         };
         errdefer r.deinit();
@@ -2403,8 +2440,13 @@ pub const Model = struct {
     /// count is known and torn down with the model.
     ane_eng: ?*ane.AnePrefill = null,
     ane_rest: []AneRestMlp = &.{},
+    dit_streamer: ?*dit_stream_mod.BlockStreamer = null,
 
     pub fn load(allocator: std.mem.Allocator, w: *Weights, cfg: Config, dt: mlx.mlx_dtype, s: S) !Model {
+        return loadInner(allocator, w, cfg, dt, s, null);
+    }
+
+    fn loadInner(allocator: std.mem.Allocator, w: *Weights, cfg: Config, dt: mlx.mlx_dtype, s: S, stream_plan: ?*const dit_stream_mod.Plan) !Model {
         var m: Model = undefined;
         m.allocator = allocator;
         m.cfg = cfg;
@@ -2414,6 +2456,7 @@ pub const Model = struct {
         m.vsa = null;
         m.ane_eng = null;
         m.ane_rest = &.{};
+        m.dit_streamer = null;
 
         const f32t = mlx.mlx_dtype.float32;
         // These stay fp32 because the CHECKPOINT stores them fp32 — the patch
@@ -2453,7 +2496,9 @@ pub const Model = struct {
 
         m.blocks = try allocator.alloc(BlockW, cfg.num_layers);
         for (m.blocks, 0..) |*b, i| {
-            b.* = try BlockW.load(w, allocator, @intCast(i), cfg, dt, s);
+            const bp: ?[]const struct { part_path: []const u8, param: []const u8, spec: dit_stream_mod.TensorSpec } =
+                if (stream_plan) |p| p.by_block[i].items else null;
+            b.* = try BlockW.load(w, allocator, @intCast(i), cfg, dt, s, bp);
             if (w8a8.w8a8State().enabled) w.dropBlock("blocks.{d}.", i);
         }
 
@@ -2489,6 +2534,8 @@ pub const Model = struct {
         if (self.final_adaln) |*fa| fa.deinit();
         if (self.adaln_tables) |*t| t.deinit();
         self.aneDeinit();
+        if (self.dit_streamer) |st| st.deinit();
+        self.dit_streamer = null;
     }
 
     fn aneDeinit(self: *Model) void {
@@ -3122,7 +3169,7 @@ pub const Model = struct {
 
     /// Every block over the rows in `h` (all of them, or one rank's run under a row split,
     /// whose attention then gathers the other rank's keys): `h` is replaced by the output.
-    pub fn runBlocks(self: *const Model, h: *mlx.mlx_array, t_emb: mlx.mlx_array, zero_mods: mlx.mlx_array, runs: []const ModRun, rope: RopeTables, layout: ?*const PackedLayout, attn_bcast: ?*AttnBroadcast, attn_refresh: bool, s: S) !void {
+    pub fn runBlocks(self: *Model, h: *mlx.mlx_array, t_emb: mlx.mlx_array, zero_mods: mlx.mlx_array, runs: []const ModRun, rope: RopeTables, layout: ?*const PackedLayout, attn_bcast: ?*AttnBroadcast, attn_refresh: bool, s: S) !void {
         const a = self.allocator;
         const cfg = self.cfg;
         // Each block ends in a gated add that the NEXT norm absorbs (`gateNormMod`), so a branch
@@ -3138,6 +3185,15 @@ pub const Model = struct {
         const fused: ?FusedMod = if (row_mod.ctx != null) .{ .row_mod = row_mod, .eps = eps_a } else null;
 
         for (self.blocks, 0..) |*b, bi| {
+            if (self.dit_streamer) |st| {
+                try st.acquire(@intCast(bi));
+                if (st.tensorsFor(@intCast(bi))) |slot| streamAttachBlock(b, slot);
+            }
+            defer if (self.dit_streamer) |st| blk: {
+                try mlx.check(mlx.mlx_array_eval(h.*));
+                st.release(@intCast(bi));
+                break :blk;
+            };
             var mods: [6]mlx.mlx_array = undefined;
             var mods_owned = true;
             if (self.ablate == .adaln) {
@@ -4458,6 +4514,10 @@ pub const GenRequest = struct {
     /// weights per generation and keeps nothing resident between requests.
     lora_paths: []const []const u8 = &.{},
     lora_scales: []const f32 = &.{},
+    /// Stream DiT block quants from SSD (Phosphene-style slot pool).
+    dit_streaming: bool = false,
+    /// Return admission JSON only; load no weights.
+    admission_only: bool = false,
     /// Chained-window long clips: N back-to-back `frames`-frame windows, each
     /// conditioned on its predecessor's last decoded frame through the
     /// ordinary fl2va path. `frames` is the PER-WINDOW count; the clip
@@ -5542,6 +5602,56 @@ pub fn loadDit(allocator: std.mem.Allocator, path: []const u8, cfg: Config, dt: 
     return Model.load(allocator, &dw, cfg, dt, s);
 }
 
+/// DiT with block-quant tensors skipped at load and read through `dit_streamer` during denoise.
+pub fn loadDitStreaming(allocator: std.mem.Allocator, path: []const u8, cfg: Config, dt: mlx.mlx_dtype, s: S) !Model {
+    var header = try dit_stream_mod.scanHeader(allocator, path);
+    defer header.deinit();
+    var plan = try dit_stream_mod.planStreamed(allocator, &header, cfg.num_layers, .{ .pipeline = true });
+    var streamer = try dit_stream_mod.BlockStreamer.init(allocator, path, cfg.num_layers, .{ .pipeline = true }, s);
+    errdefer streamer.deinit();
+    const Skip = struct {
+        p: *const dit_stream_mod.Plan,
+        fn f(key: []const u8) bool {
+            return dit_stream_mod.skipStreamedKey(key, Skip.p);
+        }
+    };
+    var skip_ctx = Skip{ .p = &plan };
+    var dw = try model_mod.loadWeightsSingleFileOpt(allocator, path, .{ .skip = Skip.f });
+    defer dw.deinit();
+    var model = try Model.loadInner(allocator, &dw, cfg, dt, s, &plan);
+    plan.deinit(allocator);
+    model.dit_streamer = streamer;
+    return model;
+}
+
+fn streamAttachBlock(b: *BlockW, slot: *const dit_stream_mod.SlotArrays) void {
+    attachFused(&b.attn.qkv, "attn.qkv_proj", slot);
+    attachProj(&b.attn.out, "attn.out_proj", slot);
+    attachProj(&b.mlp.fc1, "mlp.fc1", slot);
+    attachProj(&b.mlp.fc2, "mlp.fc2", slot);
+}
+
+fn attachFused(q: *Qkv, part: []const u8, slot: *const dit_stream_mod.SlotArrays) void {
+    switch (q.*) {
+        .fused => |*l| attachMf(l, part, slot),
+        .split => |_| {},
+    }
+}
+
+fn attachProj(p: *Proj, part: []const u8, slot: *const dit_stream_mod.SlotArrays) void {
+    switch (p.*) {
+        .full => |*l| attachMf(l, part, slot),
+        .low => |_| {},
+    }
+}
+
+fn attachMf(l: *MfLinear, part: []const u8, slot: *const dit_stream_mod.SlotArrays) void {
+    if (!l.quantized) return;
+    if (slot.arrays.get(.{ part, "weight" })) |w| l.w = w;
+    if (slot.arrays.get(.{ part, "scales" })) |sc| l.scales = sc;
+    if (slot.arrays.get(.{ part, "biases" })) |bi| l.biases = bi;
+}
+
 /// One window, with STAGED residency: the 50-layer text encoder (~48 GB bf16)
 /// and the DiT (~62 GB bf16) cannot both be resident on a 128 GB machine, so
 /// the encoder is loaded, run, and freed before the DiT loads.
@@ -6198,7 +6308,10 @@ fn generateOne(
             r.bytes = req.resident_bytes;
             break :rb &r.dit.?;
         } else lb: {
-            model_local = try loadDit(allocator, paths.dit, req.geometry.dit, dt, s);
+            model_local = if (req.dit_streaming)
+                try loadDitStreaming(allocator, paths.dit, req.geometry.dit, dt, s)
+            else
+                try loadDit(allocator, paths.dit, req.geometry.dit, dt, s);
             break :lb &model_local.?;
         };
         if (req.resident) |r| {
@@ -6574,6 +6687,7 @@ fn generateOne(
         }
         if (sc_skipped > 0)
             log.info("[minimax-h3] step-cache reused velocity on {d}/{d} steps (thresh {d:.3})\n", .{ sc_skipped, n_steps, sc_thresh });
+        if (model.dit_streamer) |st| st.logDenoiseStats();
         if (bcast_reused > 0)
             log.info("[minimax-h3] attn-broadcast reused attention on {d}/{d} steps (k={d})\n", .{ bcast_reused, n_steps, bcast_k });
     }

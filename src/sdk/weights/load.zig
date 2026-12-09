@@ -128,6 +128,10 @@ pub fn dsv41VisionKey(key: []const u8) bool {
 /// sidecar files that live beside the trunk shards (e.g. a root-level
 /// `mtp.safetensors`), where a directory scan would sweep in the trunk.
 pub fn loadWeightsSingleFile(allocator: std.mem.Allocator, abs_path: []const u8) !Weights {
+    return loadWeightsSingleFileOpt(allocator, abs_path, .{});
+}
+
+pub fn loadWeightsSingleFileOpt(allocator: std.mem.Allocator, abs_path: []const u8, opts: LoadOpts) !Weights {
     var weights = Weights.init(allocator);
     errdefer weights.deinit();
 
@@ -136,7 +140,7 @@ pub fn loadWeightsSingleFile(allocator: std.mem.Allocator, abs_path: []const u8)
 
     const pathz = try allocator.dupeSentinel(u8, abs_path, 0);
     defer allocator.free(pathz);
-    try loadSafetensorsFile(allocator, &weights, pathz, s, .{});
+    try loadSafetensorsFile(allocator, &weights, pathz, s, opts);
 
     if (weights.count() == 0) {
         log.err("no usable weights loaded from {s} — corrupt or empty safetensors file?\n", .{abs_path});

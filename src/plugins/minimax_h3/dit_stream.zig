@@ -1,0 +1,592 @@
+//! Phosphene-style DiT block weight streaming: header-only tensor ranges, fixed slot pool, preadv workers.
+
+const std = @import("std");
+const mlx = @import("../../mlx/ffi.zig");
+const io_expert = @import("../../sdk/weights/streamed/expert/io.zig");
+const mage_flow = @import("../mage_flow/mage_flow.zig");
+const log = @import("../../sdk/util/log.zig");
+
+const MfLinear = mage_flow.MfLinear;
+const S = mlx.mlx_stream;
+const testing = std.testing;
+
+pub const Part = enum { qkv, out, fc1, fc2 };
+pub const Param = enum { weight, scales, biases, bias };
+
+pub const FileDtype = enum { u32, bf16, f32, other };
+
+pub const TensorSpec = struct {
+    shape: [2]u64,
+    dtype: FileDtype,
+    offset: u64,
+    nbytes: u64,
+};
+
+pub const Policy = struct {
+    prefetch: u32 = 1,
+    workers: u32 = 4,
+    nocache: bool = true,
+    pipeline: bool = true,
+    resident_blocks: []const u32 = &.{},
+    resident_parts: []const Part = &.{},
+
+    pub fn slotCount(self: Policy, streamed_blocks: u32) u32 {
+        if (streamed_blocks == 0) return 0;
+        const pipe: u32 = if (self.pipeline) 1 else 0;
+        const n = self.prefetch + 1 + pipe;
+        return @min(n, streamed_blocks);
+    }
+};
+
+pub const Index = struct {
+    arena: std.heap.ArenaAllocator,
+    tensors: std.StringArrayHashMapUnmanaged(TensorSpec),
+
+    pub fn deinit(self: *Index) void {
+        self.arena.deinit();
+    }
+
+    pub fn get(self: *const Index, key: []const u8) ?TensorSpec {
+        return self.tensors.get(key);
+    }
+};
+
+/// Header-only scan of one DiT safetensors file (no tensor bytes read).
+pub fn scanHeader(a: std.mem.Allocator, abs_path: []const u8) !Index {
+    const pathz = try a.dupeSentinel(u8, abs_path, 0);
+    defer a.free(pathz);
+    const fd = io_expert.openUncached(pathz.ptr, null) catch return error.DitStreamFile;
+    defer fd.close();
+
+    var lenb: [8]u8 = undefined;
+    if (fd.size < 8 or std.c.pread(fd.fd, &lenb, 8, 0) != 8) return error.DitStreamTruncated;
+    const hlen = std.mem.readInt(u64, &lenb, .little);
+    if (hlen > fd.size - 8 or hlen > 256 << 20) return error.DitStreamTruncated;
+    const hbuf = try a.alloc(u8, @intCast(hlen));
+    defer a.free(hbuf);
+    if (std.c.pread(fd.fd, hbuf.ptr, hbuf.len, 8) != @as(isize, @intCast(hlen))) return error.DitStreamTruncated;
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    errdefer arena.deinit();
+    const ar = arena.allocator();
+    const hdr = std.json.parseFromSliceLeaky(std.json.Value, ar, hbuf, .{}) catch return error.DitStreamHeader;
+    if (hdr != .object) return error.DitStreamHeader;
+
+    var idx: Index = .{ .arena = arena, .tensors = .empty };
+    const base: u64 = 8 + hlen;
+  var it = hdr.object.iterator();
+    while (it.next()) |kv| {
+        if (std.mem.eql(u8, kv.key_ptr.*, "__metadata__")) continue;
+        const parsed = parseBlockKey(kv.key_ptr.*) orelse continue;
+        const v = kv.value_ptr.*;
+        if (v != .object) return error.DitStreamHeader;
+        const spec = try metaToSpec(ar, v, base, fd.size) catch return error.DitStreamHeader;
+        const gop = try idx.tensors.getOrPut(ar, kv.key_ptr.*);
+        gop.key_ptr.* = try ar.dupe(u8, kv.key_ptr.*);
+        gop.value_ptr.* = spec;
+        _ = parsed;
+    }
+    return idx;
+}
+
+pub const BlockPlan = std.ArrayListUnmanaged(struct { part_path: []const u8, param: []const u8, spec: TensorSpec });
+
+pub const Plan = struct {
+    /// block index -> tensors to stream for that block
+    by_block: []BlockPlan,
+    streamed: []u32,
+    block_stream_bytes: u64,
+    non_block_bytes: u64,
+    dit_total_bytes: u64,
+    policy: Policy,
+
+    pub fn deinit(self: *Plan, a: std.mem.Allocator) void {
+        for (self.by_block) |*bp| bp.deinit(a);
+        a.free(self.by_block);
+        a.free(self.streamed);
+    }
+};
+
+pub fn planStreamed(a: std.mem.Allocator, idx: *const Index, num_layers: u32, policy: Policy) !Plan {
+    var by_block = try a.alloc(BlockPlan, num_layers);
+    @memset(by_block, .{});
+    var streamed: std.ArrayListUnmanaged(u32) = .empty;
+    var block_stream_bytes: u64 = 0;
+    var non_block_bytes: u64 = 0;
+    var dit_total: u64 = 0;
+
+    var resident_blocks = std.AutoHashMap(u32, void).init(a);
+    defer resident_blocks.deinit();
+    for (policy.resident_blocks) |b| try resident_blocks.put(b, {});
+
+    var resident_parts = std.AutoHashMap(Part, void).init(a);
+    defer resident_parts.deinit();
+    for (policy.resident_parts) |p| try resident_parts.put(p, {});
+
+    var it = idx.tensors.iterator();
+    while (it.next()) |e| {
+        const key = e.key_ptr.*;
+        const nbytes = e.value_ptr.nbytes;
+        dit_total += nbytes;
+        const bk = parseBlockKey(key) orelse {
+            non_block_bytes += nbytes;
+            continue;
+        };
+        if (bk.block >= num_layers) continue;
+        if (resident_blocks.contains(bk.block)) {
+            non_block_bytes += nbytes;
+            continue;
+        }
+        if (resident_parts.contains(bk.part)) {
+            non_block_bytes += nbytes;
+            continue;
+        }
+        if (!isStreamParam(bk.param)) continue;
+        const part_path = partPath(bk.part);
+        try by_block[bk.block].append(a, .{
+            .part_path = part_path,
+            .param = paramName(bk.param),
+            .spec = e.value_ptr.*,
+        });
+    }
+
+    for (0..num_layers) |bi| {
+        const b: u32 = @intCast(bi);
+        if (by_block[bi].items.len == 0) continue;
+        try streamed.append(a, b);
+        var max_block: u64 = 0;
+        for (by_block[bi].items) |t| max_block += t.spec.nbytes;
+        block_stream_bytes = @max(block_stream_bytes, max_block);
+    }
+
+    return .{
+        .by_block = by_block,
+        .streamed = try streamed.toOwnedSlice(a),
+        .block_stream_bytes = block_stream_bytes,
+        .non_block_bytes = non_block_bytes,
+        .dit_total_bytes = dit_total,
+        .policy = policy,
+    };
+}
+
+pub fn skipStreamedKey(key: []const u8, plan: *const Plan) bool {
+    const bk = parseBlockKey(key) orelse return false;
+    if (bk.block >= plan.by_block.len) return false;
+    if (plan.by_block[bk.block].items.len == 0) return false;
+    if (!isStreamParam(bk.param)) return false;
+    return true;
+}
+
+pub const SlotArrays = struct {
+    /// (part_path, param) -> evaluated array
+    arrays: std.AutoArrayHashMapUnmanaged(struct { []const u8, []const u8 }, mlx.mlx_array),
+    staging: std.AutoArrayHashMapUnmanaged(struct { []const u8, []const u8 }, []u8),
+    block: ?u32 = null,
+    in_use: bool = false,
+    read_done: std.Thread.ResetEvent = .{},
+};
+
+pub const BlockStreamer = struct {
+    allocator: std.mem.Allocator,
+    path: []u8,
+    fd: io_expert.UncachedFd,
+    plan: Plan,
+    slots: []SlotArrays,
+    template: std.AutoArrayHashMapUnmanaged(struct { []const u8, []const u8 }, TensorSpec),
+    slot_bytes: u64,
+    workers: []std.Thread,
+    work: std.Thread.Condition = .{},
+    work_lock: std.Thread.Mutex = .{},
+    shutdown: bool = false,
+    job_block: ?u32 = null,
+    job_slot: ?*SlotArrays = null,
+    bytes_read: u64 = 0,
+    wait_ns: u64 = 0,
+    read_ns: u64 = 0,
+
+    pub fn init(a: std.mem.Allocator, dit_path: []const u8, num_layers: u32, policy: Policy, s: S) !*BlockStreamer {
+        var header = try scanHeader(a, dit_path);
+        defer header.deinit();
+        var plan = try planStreamed(a, &header, num_layers, policy);
+        const pathz = try a.dupeSentinel(u8, dit_path, 0);
+        errdefer a.free(pathz);
+        const fd = try io_expert.openUncached(pathz.ptr, null);
+        errdefer fd.close();
+
+        var template: std.AutoArrayHashMapUnmanaged(struct { []const u8, []const u8 }, TensorSpec) = .empty;
+        for (plan.streamed) |b| {
+            for (plan.by_block[b].items) |t| {
+                const k = .{ t.part_path, t.param };
+                const gop = try template.getOrPut(a, k);
+                if (!gop.found_existing) gop.value_ptr.* = t.spec else if (!specsEqual(gop.value_ptr.*, t.spec)) return error.DitStreamShapeMismatch;
+            }
+        }
+
+        const nslots = policy.slotCount(@intCast(plan.streamed.len));
+        const slots = try a.alloc(SlotArrays, nslots);
+        for (slots) |*sl| sl.* = .{ .read_done = .{} };
+
+        var slot_bytes: u64 = 0;
+        var kit = template.iterator();
+        while (kit.next()) |e| {
+            slot_bytes += e.value_ptr.nbytes;
+            for (slots) |*sl| {
+                const arr = try zerosForSpec(a, e.value_ptr.*, s);
+                const gop = try sl.arrays.getOrPut(a, e.key_ptr.*);
+                gop.value_ptr.* = arr;
+                const stage = try a.alloc(u8, @intCast(e.value_ptr.nbytes));
+                try sl.staging.put(a, e.key_ptr.*, stage);
+            }
+        }
+
+        const self = try a.create(BlockStreamer);
+        errdefer a.destroy(self);
+        const nw = if (nslots > 0) @min(policy.workers, @as(u32, 4)) else 0;
+        const workers = if (nw > 0) try a.alloc(std.Thread, nw) else @as([]std.Thread, &.{});
+        self.* = .{
+            .allocator = a,
+            .path = pathz,
+            .fd = fd,
+            .plan = plan,
+            .slots = slots,
+            .template = template,
+            .slot_bytes = slot_bytes,
+            .workers = workers,
+        };
+        for (self.workers) |*t| t.* = try std.Thread.spawn(.{}, workerMain, .{self});
+        return self;
+    }
+
+    pub fn deinit(self: *BlockStreamer) void {
+        self.shutdown = true;
+        self.work_lock.lock();
+        self.work.broadcast();
+        self.work_lock.unlock();
+        for (self.workers) |t| t.join();
+        self.allocator.free(self.workers);
+        for (self.slots) |*sl| {
+            var it = sl.arrays.iterator();
+            while (it.next()) |e| _ = mlx.mlx_array_free(e.value_ptr.*);
+            sl.arrays.deinit(self.allocator);
+            var st = sl.staging.iterator();
+            while (st.next()) |e| self.allocator.free(e.value_ptr);
+            sl.staging.deinit(self.allocator);
+        }
+        self.allocator.free(self.slots);
+        self.template.deinit(self.allocator);
+        self.plan.deinit(self.allocator);
+        self.fd.close();
+        self.allocator.free(self.path);
+        self.allocator.destroy(self);
+    }
+
+    pub fn acquire(self: *BlockStreamer, block: u32) !void {
+        if (block >= self.plan.by_block.len or self.plan.by_block[block].items.len == 0) return;
+        const slot = try self.slotFor(block);
+        const t0 = std.time.nanoTimestamp();
+        slot.read_done.wait();
+        const waited: u64 = @intCast(std.time.nanoTimestamp() - t0);
+        self.wait_ns += waited;
+        self.bytes_read += self.slotBytesFor(block);
+        slot.in_use = true;
+        self.queuePrefetch(block);
+    }
+
+    pub fn release(self: *BlockStreamer, block: u32) void {
+        if (block >= self.plan.by_block.len or self.plan.by_block[block].items.len == 0) return;
+        if (self.slotForSync(block)) |slot| {
+            slot.block = null;
+            slot.in_use = false;
+        }
+    }
+
+    pub fn tensorsFor(self: *BlockStreamer, block: u32) ?*const SlotArrays {
+        return self.slotForSync(block);
+    }
+
+    pub fn logDenoiseStats(self: *const BlockStreamer) void {
+        const gib = @as(f64, @floatFromInt(self.bytes_read)) / (1024.0 * 1024.0 * 1024.0);
+        log.info("[minimax-h3] dit stream: {:.2} GiB read, wait {:.1} ms, read {:.1} ms\n", .{
+            gib,
+            @as(f64, @floatFromInt(self.wait_ns)) / 1e6,
+            @as(f64, @floatFromInt(self.read_ns)) / 1e6,
+        });
+    }
+
+    fn slotBytesFor(self: *const BlockStreamer, block: u32) u64 {
+        var n: u64 = 0;
+        for (self.plan.by_block[block].items) |t| n += t.spec.nbytes;
+        return n;
+    }
+
+    fn slotFor(self: *BlockStreamer, block: u32) !*SlotArrays {
+        if (self.slotForSync(block)) |s| return s;
+        const free = self.freeSlot() orelse return error.DitStreamNoSlot;
+        self.scheduleRead(block, free);
+        return free;
+    }
+
+    fn slotForSync(self: *BlockStreamer, block: u32) ?*SlotArrays {
+        for (self.slots) |*sl| if (sl.block == block) return sl;
+        return null;
+    }
+
+    fn freeSlot(self: *BlockStreamer) ?*SlotArrays {
+        for (self.slots) |*sl| if (sl.block == null and !sl.in_use) return sl;
+        return null;
+    }
+
+    fn scheduleRead(self: *BlockStreamer, block: u32, slot: *SlotArrays) void {
+        slot.block = block;
+        slot.read_done.reset();
+        self.work_lock.lock();
+        self.job_block = block;
+        self.job_slot = slot;
+        self.work.broadcast();
+        self.work_lock.unlock();
+    }
+
+    fn queuePrefetch(self: *BlockStreamer, after: u32) void {
+        var nxt = after;
+        var left = self.slots.len - 1;
+        while (left > 0) : (left -= 1) {
+            nxt = self.nextStreamed(nxt) orelse break;
+            if (nxt == after) break;
+            if (self.slotForSync(nxt) != null) break;
+            const free = self.freeSlot() orelse break;
+            self.scheduleRead(nxt, free);
+        }
+    }
+
+    fn nextStreamed(self: *const BlockStreamer, block: u32) ?u32 {
+        for (self.plan.streamed) |b| if (b > block) return b;
+        return if (self.plan.streamed.len > 0) self.plan.streamed[0] else null;
+    }
+
+    fn workerMain(self: *BlockStreamer) void {
+        while (true) {
+            self.work_lock.lock();
+            while (self.job_slot == null and !self.shutdown) self.work.wait();
+            if (self.shutdown and self.job_slot == null) {
+                self.work_lock.unlock();
+                return;
+            }
+            const block = self.job_block.?;
+            const slot = self.job_slot.?;
+            self.job_block = null;
+            self.job_slot = null;
+            self.work_lock.unlock();
+
+            const t0 = std.time.nanoTimestamp();
+            self.readBlock(block, slot) catch |_| {};
+            self.read_ns += @intCast(std.time.nanoTimestamp() - t0);
+            slot.read_done.set();
+        }
+    }
+
+    fn readBlock(self: *BlockStreamer, block: u32, slot: *SlotArrays) !void {
+        for (self.plan.by_block[block].items) |t| {
+            const k = .{ t.part_path, t.param };
+            const stage = slot.staging.get(k) orelse return error.DitStreamStaging;
+            if (stage.len != t.spec.nbytes) return error.DitStreamStaging;
+            var done: u64 = 0;
+            while (done < t.spec.nbytes) {
+                const n = std.c.pread(self.fd.fd, stage.ptr + done, stage.len - done, @intCast(t.spec.offset + done));
+                if (n <= 0) return error.DitStreamRead;
+                done += @intCast(n);
+            }
+            const arrp = slot.arrays.getPtr(k) orelse return error.DitStreamStaging;
+            try uploadBytes(arrp, stage, t.spec, self.allocator);
+        }
+    }
+};
+
+fn uploadBytes(arr: *mlx.mlx_array, bytes: []const u8, spec: TensorSpec, a: std.mem.Allocator) !void {
+    const cs = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cs);
+    const dt: mlx.mlx_dtype = switch (spec.dtype) {
+        .u32 => .uint32,
+        .bf16 => .bfloat16,
+        .f32 => .float32,
+        .other => return error.DitStreamDtype,
+    };
+    const shape = [_]c_int{ @intCast(spec.shape[0]), @intCast(spec.shape[1]) };
+    const elem: usize = switch (dt) {
+        .uint32 => 4,
+        .bfloat16 => 2,
+        .float32 => 4,
+        else => return error.DitStreamDtype,
+    };
+    const need = spec.shape[0] * spec.shape[1] * elem;
+    if (need != bytes.len) return error.DitStreamStaging;
+    const copy = try a.alloc(u8, bytes.len);
+    defer a.free(copy);
+    @memcpy(copy, bytes);
+    var next = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_array_new_data(&next, copy.ptr, &shape, 2, dt, cs));
+    try mlx.check(mlx.mlx_array_eval(next));
+    _ = mlx.mlx_array_free(arr.*);
+    arr.* = next;
+}
+
+fn specsEqual(a: TensorSpec, b: TensorSpec) bool {
+    return a.nbytes == b.nbytes and a.dtype == b.dtype and a.shape[0] == b.shape[0] and a.shape[1] == b.shape[1];
+}
+
+/// Evaluated zero quant linears for a streamed block before the first acquire.
+pub fn placeholderLinear(a: std.mem.Allocator, w: TensorSpec, sc: TensorSpec, bi: TensorSpec, in_features: u32, dtype: mlx.mlx_dtype, s: S) !MfLinear {
+    const w_cols: u32 = @intCast(w.shape[1]);
+    const s_cols: u32 = @intCast(sc.shape[1]);
+    const bits: u32 = @intCast(@divExact(32 * w_cols, in_features));
+    const gs: u32 = @intCast(@divExact(in_features, s_cols));
+    const weight = try zerosForSpec(a, w, s);
+    errdefer _ = mlx.mlx_array_free(weight);
+    const scales = try zerosForSpec(a, sc, s);
+    errdefer _ = mlx.mlx_array_free(scales);
+    const biases = try zerosForSpec(a, bi, s);
+    return .{
+        .quantized = true,
+        .w = weight,
+        .scales = scales,
+        .biases = biases,
+        .dtype = dtype,
+        .bits = bits,
+        .group_size = gs,
+    };
+}
+
+pub fn specFor(items: []const struct { part_path: []const u8, param: []const u8, spec: TensorSpec }, part: []const u8, param: []const u8) ?TensorSpec {
+    for (items) |t| if (std.mem.eql(u8, t.part_path, part) and std.mem.eql(u8, t.param, param)) return t.spec;
+    return null;
+}
+
+fn zerosForSpec(a: std.mem.Allocator, spec: TensorSpec, s: S) !mlx.mlx_array {
+    const dt: mlx.mlx_dtype = switch (spec.dtype) {
+        .u32 => .uint32,
+        .bf16 => .bfloat16,
+        .f32 => .float32,
+        .other => return error.DitStreamDtype,
+    };
+    var o = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_zeros(&o, &[_]c_int{ @intCast(spec.shape[0]), @intCast(spec.shape[1]) }, 2, dt, s));
+    try mlx.check(mlx.mlx_array_eval(o));
+    return o;
+}
+
+const ParsedKey = struct { block: u32, part: Part, param: Param };
+
+fn parseBlockKey(key: []const u8) ?ParsedKey {
+    if (!std.mem.startsWith(u8, key, "blocks.")) return null;
+    var rest = key["blocks.".len..];
+    const dot = std.mem.indexOf(u8, rest, ".") orelse return null;
+    const block = std.fmt.parseInt(u32, rest[0..dot], 10) catch return null;
+    rest = rest[dot + 1 ..];
+    const part: Part = if (std.mem.startsWith(u8, rest, "attn.qkv_proj."))
+        .qkv
+    else if (std.mem.startsWith(u8, rest, "attn.out_proj."))
+        .out
+    else if (std.mem.startsWith(u8, rest, "mlp.fc1."))
+        .fc1
+    else if (std.mem.startsWith(u8, rest, "mlp.fc2."))
+        .fc2
+    else
+        return null;
+    const param_str = if (part == .qkv or part == .out or part == .fc1 or part == .fc2) blk: {
+        const i = std.mem.indexOf(u8, rest, ".") orelse return null;
+        break :blk rest[i + 1 ..];
+    } else return null;
+    const param: Param = if (std.mem.eql(u8, param_str, "weight"))
+        .weight
+    else if (std.mem.eql(u8, param_str, "scales"))
+        .scales
+    else if (std.mem.eql(u8, param_str, "biases"))
+        .biases
+    else if (std.mem.eql(u8, param_str, "bias"))
+        .bias
+    else
+        return null;
+    return .{ .block = block, .part = part, .param = param };
+}
+
+fn isStreamParam(p: Param) bool {
+    return p == .weight or p == .scales or p == .biases;
+}
+
+fn partPath(part: Part) []const u8 {
+    return switch (part) {
+        .qkv => "attn.qkv_proj",
+        .out => "attn.out_proj",
+        .fc1 => "mlp.fc1",
+        .fc2 => "mlp.fc2",
+    };
+}
+
+fn paramName(p: Param) []const u8 {
+    return switch (p) {
+        .weight => "weight",
+        .scales => "scales",
+        .biases => "biases",
+        .bias => "bias",
+    };
+}
+
+fn metaToSpec(a: std.mem.Allocator, v: std.json.Value, base: u64, file_size: u64) !TensorSpec {
+    _ = a;
+    if (v != .object) return error.DitStreamHeader;
+    const dt = v.object.get("dtype") orelse return error.DitStreamHeader;
+    const shape = v.object.get("shape") orelse return error.DitStreamHeader;
+    const offs = v.object.get("data_offsets") orelse return error.DitStreamHeader;
+    if (dt != .string or shape != .array or offs != .array or offs.array.items.len != 2) return error.DitStreamHeader;
+    const file_dtype: FileDtype = if (std.mem.eql(u8, dt.string, "U32"))
+        .u32
+    else if (std.mem.eql(u8, dt.string, "BF16"))
+        .bf16
+    else if (std.mem.eql(u8, dt.string, "F32"))
+        .f32
+    else
+        .other;
+    if (shape.array.items.len != 2) return error.DitStreamHeader;
+    const sh: [2]u64 = shp: {
+        var out: [2]u64 = undefined;
+        for (shape.array.items, &out) |x, *d| {
+            d.* = if (x == .integer and x.integer >= 0) @intCast(x.integer) else return error.DitStreamHeader;
+        }
+        break :shp out;
+    };
+    const o = offs.array.items;
+    if (o[0] != .integer or o[1] != .integer or o[0].integer < 0 or o[1].integer < o[0].integer) return error.DitStreamHeader;
+    const start = base + @as(u64, @intCast(o[0].integer));
+    const len: u64 = @intCast(o[1].integer - o[0].integer);
+    if (start + len > file_size) return error.DitStreamTruncated;
+    return .{ .shape = sh, .dtype = file_dtype, .offset = start, .nbytes = len };
+}
+
+test "dit stream: planStreamed marks block linears, not norms" {
+    const a = testing.allocator;
+    var idx: Index = .{ .arena = std.heap.ArenaAllocator.init(a), .tensors = .empty };
+    defer idx.deinit();
+    const ar = idx.arena.allocator();
+    try idx.tensors.put(ar, "blocks.0.attn.qkv_proj.weight", .{ .shape = .{ 10, 20 }, .dtype = .u32, .offset = 100, .nbytes = 800 });
+    try idx.tensors.put(ar, "blocks.0.norm1.weight", .{ .shape = .{ 1, 256 }, .dtype = .bf16, .offset = 900, .nbytes = 512 });
+    try idx.tensors.put(ar, "video_patch_proj.weight", .{ .shape = .{ 4, 4 }, .dtype = .f32, .offset = 2000, .nbytes = 64 });
+
+    var plan = try planStreamed(a, &idx, 2, .{});
+    defer plan.deinit(a);
+    try testing.expectEqual(@as(usize, 1), plan.streamed.len);
+    try testing.expectEqual(@as(u32, 0), plan.streamed[0]);
+    try testing.expect(plan.by_block[0].items.len == 1);
+    try testing.expect(plan.non_block_bytes > plan.block_stream_bytes);
+}
+
+test "dit stream: skipStreamedKey matches planned tensors only" {
+    const a = testing.allocator;
+    var idx: Index = .{ .arena = std.heap.ArenaAllocator.init(a), .tensors = .empty };
+    defer idx.deinit();
+    const ar = idx.arena.allocator();
+    try idx.tensors.put(ar, "blocks.1.mlp.fc2.scales", .{ .shape = .{ 8, 4 }, .dtype = .bf16, .offset = 0, .nbytes = 64 });
+    var plan = try planStreamed(a, &idx, 3, .{});
+    defer plan.deinit(a);
+    try testing.expect(skipStreamedKey("blocks.1.mlp.fc2.scales", &plan));
+    try testing.expect(!skipStreamedKey("blocks.1.mlp.fc2.bias", &plan));
+    try testing.expect(!skipStreamedKey("blocks.0.mlp.fc2.scales", &plan));
+}

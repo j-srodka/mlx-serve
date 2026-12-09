@@ -19,6 +19,8 @@ const h3 = @import("h3.zig");
 const upscaler = @import("upscaler.zig");
 const vsa = @import("vsa.zig");
 const h3_refmod = @import("../../h3_refmod.zig");
+const dit_stream_mod = @import("dit_stream.zig");
+const admission_mod = @import("admission.zig");
 const model_mod = @import("../../sdk/weights/load.zig");
 const vae_mod = @import("vae.zig");
 const audio_mod = @import("audio.zig");
@@ -693,6 +695,10 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     } else
         stepsIn(&b, if (turbo) 4 else 30, 1, 100) orelse return bad("'steps' must be in [1,100]");
     const seed = b.uint("seed") orelse 0;
+    const dit_streaming = b.flag("dit_streaming");
+    const admission_only = b.flag("admission_only");
+    if (dit_streaming and @import("../../sdk/blocks/dit/w8a8.zig").w8a8State().enabled)
+        return Verdict.named(.unsupported, "dit_streaming cannot be used with int8 DiT weights (--w8a8)");
     const requested_frames = u32Field(&b, "num_frames", 56);
     if (width % 32 != 0 or height % 32 != 0) return bad("width and height must be multiples of 32");
     if (turbo and steps < 4) return bad("turbo needs at least 4 steps (the distillation's own floor, and its default)");
@@ -1061,6 +1067,43 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
         }
     }
 
+    if (admission_only and dit_streaming) {
+        var te_h = dit_stream_mod.scanHeader(gpa, paths.text_encoder) catch return bad("text_encoder header unreadable");
+        defer te_h.deinit();
+        var lora_bytes: u64 = 0;
+        if (turbo) lora_bytes += dir.fileBytes("turbo_lora.safetensors");
+        for (e.lora_paths[0..e.lora_n]) |lp| {
+            const f = std.Io.Dir.openFileAbsolute(io, lp, .{}) catch continue;
+            const st = f.stat(io, .size) catch {
+                f.close(io);
+                continue;
+            };
+            f.close(io);
+            lora_bytes += st.size;
+        }
+        const rep = admission_mod.admit(
+            gpa,
+            paths.dit,
+            e.geometry.dit.num_layers,
+            rows,
+            width,
+            height,
+            shape.frame_count,
+            &te_h,
+            dir.fileBytes("video_vae.safetensors"),
+            lora_bytes,
+            mem.host_avail,
+            mem.total,
+        ) catch return job.failure(error.OutOfMemory, "admission failed");
+        const body = admission_mod.formatJson(gpa, rep) catch return Verdict.refuse(.busy, "out of memory");
+        defer gpa.free(body);
+        const wrapped = std.fmt.allocPrint(gpa, "{{{s}}}", .{body}) catch return Verdict.refuse(.busy, "out of memory");
+        gpa.free(e.result);
+        e.result = wrapped;
+        if (rep.verdict != .ok) return Verdict.named(.unsupported, rep.message);
+        return .ok;
+    }
+
     var res = h3.generate(gpa, io, paths, .{
         .geometry = e.geometry,
         .resident = if (plan) |p| p.r else null,
@@ -1100,6 +1143,8 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
         .audio_only_steps_snap_from = audio_only_steps_snap_from,
         .keyframes = kfs.buf[0..kfs.n],
         .refs = refs.items,
+        .dit_streaming = dit_streaming,
+        .admission_only = admission_only,
     }, job.progressOf(progress), s) catch |err| return switch (err) {
         error.Cancelled => job.client_left,
         // The LoRA failures are the user's to fix, each with its own remedy.
