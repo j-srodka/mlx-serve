@@ -1,0 +1,71 @@
+[mem] MLX buffer-pool cap 3072 MB (was 46694 MB)
+Logging to /Users/jsrodka/.mlx-serve/logs/mlx-serve-8097.log (rotates at 32 MB)
+mlx-serve 26.11.1 (MLX 0.32.5)
+[args] model: /Users/jsrodka/Models/omlx/ddalcu/MiniMax-H3-FL2VA-MLX-Serve-8bit
+[args] drafter: <none>
+[args] serve: 127.0.0.1:8097, ctx-size=0, pld=on, no-vision=false, prevent-sleep=true
+[args] kv-quant: off
+[args] kv-attn-mode: auto
+Metal GPU: true
+mlx-serve 26.11.1 (native video engine)
+[args] model: /Users/jsrodka/Models/omlx/ddalcu/MiniMax-H3-FL2VA-MLX-Serve-8bit
+[args] serve: 127.0.0.1:8097
+[registry] max_resident_models=3, max_resident_mem=45.6 GB
+[gen] loading video engine: /Users/jsrodka/Models/omlx/ddalcu/MiniMax-H3-FL2VA-MLX-Serve-8bit
+[preflight] media peak ~26.28 GB (staged residency), available 37.87 GB
+[gen] minimax_h3 ready through its plugin table
+Model ready (loaded on inference thread).
+Hot prefix cache: requested capacity=32 but disabled by scheduler
+Concurrency: --max-concurrent=1, batched decode on
+Context size: 4096 tokens (auto: the model's maximum; memory would allow 3650721792) [pinned]
+Model context length: 4096 tokens
+Reasoning budget: unlimited
+PLD speculative decoding: ENABLED (draft_len=5, key_len=3; default for new requests)
+
+Server listening on http://127.0.0.1:8097
+  GET  /
+  GET  /health
+  GET  /props
+  GET  /v1/models
+  POST /v1/chat/completions
+  POST /v1/completions
+  POST /v1/embeddings
+  POST /v1/decisions, /v1/systemone (Laya, Kev, D1, Clef)
+  POST /v1/messages (Anthropic)
+  POST /v1/responses (OpenAI Responses)
+  POST /v1/responses/compact
+  GET  /v1/responses/{id}
+  DEL  /v1/responses/{id}
+  POST /tokenize
+  POST /detokenize
+
+RSS: 36M  Mem: 26%  CPU: 8%  GPU: 99%
+[minimax-h3] 416x768 56 frames (17 latent, 93 audio), 6 steps
+  parsed tokenizer (6 MB) in 40ms
+  loaded 151643 vocab entries in 4ms
+  loaded 151387 merges in 4ms
+Tokenizer loaded: 151669 vocab, 151387 merges, 26 special tokens (byte-level BPE)
+[minimax-h3] prompt -> 28 tokens (51 ms)
+[minimax-h3] text encoded (28 rows, 0 vision), encoder resident 25.58 GB, released (4391 ms load+encode)
+[lora] minimax_h3_turbo_v4_step600_ema.safetensors: scale 1.0000 (file declares no alpha)
+[minimax-h3] lora 1/1: 259/259 modules, scale 1.00 — minimax_h3_turbo_v4_step600_ema.safetensors
+[minimax-h3] adaln precomputed for 11 timesteps; 13B modulation weights released
+[minimax-h3] dit resident: 20.75 GB mlx-active
+[minimax-h3] fused swiglu engaged: rows=28 ffn=14336
+[minimax-h3] dit loaded in 4904 ms, text refined in 43 ms
+[minimax-h3] speed recipe: step-cache 0.000, attn-broadcast k=0 (turbo=false)
+[add-norm] fused gate+norm+modulation engaged: rows=5518 d=5376
+[mf-linear] dq-gemm engaged (rows=5518, floor=2048)
+[minimax-h3] fused q/k norm+rope+layout engaged: rows=5518 heads=56 rope=96
+[minimax-h3] step 1/6 sigma 1.0000 (10415 ms)
+[minimax-h3] step 2/6 sigma 0.9836 (9783 ms)
+[minimax-h3] step 3/6 sigma 0.9600 (9877 ms)
+[minimax-h3] step 4/6 sigma 0.9231 (10119 ms)
+[minimax-h3] step 5/6 sigma 0.8571 (10109 ms)
+[minimax-h3] step 6/6 sigma 0.7059 (10004 ms)
+[minimax-h3] sampling done in 60485 ms, DiT released
+[minimax-h3] video decoded in 10251 ms (load+decode)
+[minimax-h3] audio decoded: 74400 samples/ch at 32000 Hz (479 ms)
+[gen] minimax_h3 -> 71962271 bytes
+
+Shutting down gracefully...

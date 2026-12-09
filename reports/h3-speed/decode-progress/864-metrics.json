@@ -1,0 +1,36 @@
+{
+  "status": "ok",
+  "failure_reason": null,
+  "wall_s": 110.7,
+  "peak_rss_mb": 19592.5,
+  "peak_rss_gib": 19.13,
+  "swap_baseline_gib": 1.585,
+  "swap_peak_delta_gib": 0.0,
+  "preflight": "approx_free_gib=33.8 (need >= 30; 48GB Mac staged peak max(TE,DiT) not sum)",
+  "curl": {
+    "exit": 0,
+    "stderr_tail": "",
+    "http_code": "200",
+    "bytes": 93294883
+  },
+  "server_exit": 0,
+  "step_ms": [
+    13829,
+    13076,
+    13448,
+    13571,
+    13423,
+    13340
+  ],
+  "mean_step_ms": 13447.833333333334,
+  "steps_logged": 6,
+  "steps_expected_in_log": 6,
+  "decode_chunks": [],
+  "dit_resident_gib": 20.75,
+  "stream_bytes_gib": null,
+  "stream_read_wait_ms": [],
+  "n_progress": 9,
+  "n_decode_progress": 1,
+  "complete_frames": 56,
+  "sse_error": null
+}

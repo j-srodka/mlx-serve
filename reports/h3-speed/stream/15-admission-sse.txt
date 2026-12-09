@@ -1,0 +1,2 @@
+data: {"type":"complete",{"type":"admission","verdict":"ok","dit_total":0.000,"block_stream":0.000,"non_block":0.000,"passes":{"encode":0,"denoise":0,"decode":0},"peak_pass":"decode","peak_gib":8.00,"free_now_gib":36.99,"mac_can_give_gib":42.00,"message":""}}
+

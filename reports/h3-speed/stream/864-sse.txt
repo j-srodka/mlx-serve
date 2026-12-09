@@ -1,0 +1,4 @@
+data: {"type":"progress","stage":"Encoding prompt","step":0,"total":6}
+
+data: {"type":"error","message":"MiniMax-H3 generation failed"}
+

@@ -1,0 +1,44 @@
+[mem] MLX buffer-pool cap 3072 MB (was 46694 MB)
+Logging to /Users/jsrodka/.mlx-serve/logs/mlx-serve-8097.log (rotates at 32 MB)
+mlx-serve 26.11.1 (MLX 0.32.5)
+[args] model: /Users/jsrodka/Models/omlx/ddalcu/MiniMax-H3-FL2VA-MLX-Serve-8bit
+[args] drafter: <none>
+[args] serve: 127.0.0.1:8097, ctx-size=0, pld=on, no-vision=false, prevent-sleep=true
+[args] kv-quant: off
+[args] kv-attn-mode: auto
+Metal GPU: true
+mlx-serve 26.11.1 (native video engine)
+[args] model: /Users/jsrodka/Models/omlx/ddalcu/MiniMax-H3-FL2VA-MLX-Serve-8bit
+[args] serve: 127.0.0.1:8097
+[registry] max_resident_models=3, max_resident_mem=45.6 GB
+[gen] loading video engine: /Users/jsrodka/Models/omlx/ddalcu/MiniMax-H3-FL2VA-MLX-Serve-8bit
+[preflight] media peak ~26.28 GB (staged residency), available 37.86 GB
+[gen] minimax_h3 ready through its plugin table
+Model ready (loaded on inference thread).
+Hot prefix cache: requested capacity=32 but disabled by scheduler
+Concurrency: --max-concurrent=1, batched decode on
+Context size: 4096 tokens (auto: the model's maximum; memory would allow 3650721792) [pinned]
+Model context length: 4096 tokens
+Reasoning budget: unlimited
+PLD speculative decoding: ENABLED (draft_len=5, key_len=3; default for new requests)
+
+Server listening on http://127.0.0.1:8097
+  GET  /
+  GET  /health
+  GET  /props
+  GET  /v1/models
+  POST /v1/chat/completions
+  POST /v1/completions
+  POST /v1/embeddings
+  POST /v1/decisions, /v1/systemone (Laya, Kev, D1, Clef)
+  POST /v1/messages (Anthropic)
+  POST /v1/responses (OpenAI Responses)
+  POST /v1/responses/compact
+  GET  /v1/responses/{id}
+  DEL  /v1/responses/{id}
+  POST /tokenize
+  POST /detokenize
+
+RSS: 36M  Mem: 27%  CPU: 8%  GPU: 99%
+
+Shutting down gracefully...
