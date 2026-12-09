@@ -1,0 +1,13 @@
+{
+  "type": "admission",
+  "verdict": "ok",
+  "dit_total": 19.066,
+  "block_stream": 0.381,
+  "non_block": 0.0,
+  "peak_pass": "denoise",
+  "peak_gib": 14.84,
+  "free_now_gib": 16.98,
+  "mac_can_give_gib": 42.0,
+  "message": "",
+  "load_preflight_gb": 7.8
+}

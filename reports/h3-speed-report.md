@@ -11,7 +11,7 @@ Worktree: `/Users/jsrodka/Github/mlx-serve-speed`. Owner guardrails: one render 
 | 11 | `h3-speed/block-streaming` | **ok** | **5.67 GiB** | **14.55 s/step** (+9.4% vs **10**); 114.4 GiB read | `stream/11-*` |
 | 13 | `h3-speed/block-streaming` | **ok** | **5.63 GiB** | **10.48 s/step** (+4.3% vs **12**) | `stream/13-*` |
 | 14 | `h3-speed/block-streaming` | **ok** (no skip-mem) | **4.95 GiB** | **18.77 s/step** (+29% vs **11** 14.55 s) | Splash :8000 left running. Load billed **7.80 GB** vs 17 GB avail. Artifacts `block-streaming/864-beside-splash-noskip-*` |
-| 15 | `h3-speed/block-streaming` | **admission pending** | — | — | Prior **cannot** (~45 GB resident bill). `stagedPeakBytes` wired in `c43d9d70` — re-check `admission_only` then full render if **ok** |
+| 15 | `h3-speed/block-streaming` | **admission ok; clip aborted** | **3.09 GiB** (abort) | swap Δ **2.58 GiB** at 25 s, 0/6 steps | Streamed bill **ok** peak **14.84 GiB**. Full clip hit swap guard (>1.5 GiB) with Splash still on :8000 (~14.6 GiB free). `15-admission.json`, `15-metrics.json` |
 | 1 | `h3-speed/decode-progress` | **ok** (prior session) | — | decode chunks in log/SSE | — |
 | 2, 3, 5 | `h3-speed/layers` | **ok** (prior) | load-only bills | req **5** quality ~15 dB vs baseline (layers) | — |
 | 7 | `h3-speed/token-reduction` | **ok** (no re-GPU) | **17.97 GiB** | **15.36 s/step** (+15.6% vs **10**) | Pairing log + layout test @ `d68f7729`; prior run byte-identical to **10** |
@@ -58,7 +58,9 @@ Request **9** vs restored baseline **12** (`baselines/416-stills` from git `749f
 - **REQUEST 14** — same body as **11**, Splash already on :8000 (never started/stopped). mlx-serve on 8097 only.
   - Prior run needed `--skip-mem-preflight` because **load** billed full TE **~26.3 GB**. `billLoad` now uses `streamedLoadPeakBytes` when `MLX_SERVE_H3_RESIDENT=0`.
   - **Re-run 2026-12-09, no skip:** load `[preflight] media peak ~7.80 GB`, available **17.00 GB**. Generate **ok**. Mean **18 766 ms/step**, wall **142.3 s**, peak RSS **4.95 GiB** (&lt; 8 GiB), swap Δ **0**, 56 frames, 114.4 GiB stream read, dit **2.83 GB**. Artifacts `864-beside-splash-noskip-*`.
-- **REQUEST 15** (768²×362, `fast` off, `dit_streaming`): prior `admission_only` **cannot** (~45 GB) used resident `ROW_BYTES`. After **`c43d9d70`**, re-post `bodies/req15-x1-admission.json` then full render if verdict **ok**/**busy** with honest peak (~single-digit–low-teens GiB).
+- **REQUEST 15** (768²×362, `fast` off, `dit_streaming`):
+  - **Admission** (`req15-x1-admission.json`): **ok**, peak **14.84 GiB** (denoise), free **16.98 GiB**, `mac_can_give` **42 GiB**. Load preflight **7.80 GB**. JSON `block-streaming/15-admission.json`. Old ~45 GB resident bill is gone.
+  - **Full clip** beside Splash: aborted at **24.6 s** (`aborted (swap pressure) delta=2.58 GiB`; runner floor **1.5 GiB**). RSS **3.09 GiB**, SSE only "Encoding prompt", 0 denoise steps. Did not disable the swap guard. Retry needs more free RAM (Splash off or close other apps).
 
 ## Preflight / memory
 
@@ -70,13 +72,13 @@ Request **9** vs restored baseline **12** (`baselines/416-stills` from git `749f
 | Req | Reason |
 |-----|--------|
 | 14 re-run | **done** without `--skip-mem-preflight` (load 7.80 GB; RSS 4.95 GiB) |
-| 15 | Re-check admission after bill fix; full clip if **ok** |
+| 15 full clip | Swap abort Δ2.58 GiB with Splash up and ~14.6 GiB free; admission already **ok** at 14.84 GiB |
 | 7, 9 re-GPU | Wait for log proof on a short job first |
 
 ## Open blocker for parent
 
 1. **14 done** without `--skip-mem-preflight`.
-2. **15:** admission JSON then clip if honest peak.
+2. **15:** admission **ok** (14.84 GiB). Full clip needs more free RAM / Splash off to stay under the 1.5 GiB swap-growth abort.
 3. **7/9:** one streamed or resident smoke with `token_reduction: true` and confirm log `rows=N→M` before accepting a perf A/B.
 
 Prior engineering notes below remain where not contradicted above.
