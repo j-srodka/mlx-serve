@@ -63,6 +63,6 @@ Parent repo untouched (no symlink test workaround).
 |--------|------|
 | `h3-speed/block-streaming` | `e201a81c` |
 | `h3-speed/layers` | `264633df` |
-| `h3-speed/token-reduction` | `11476bcb` |
+| `h3-speed/token-reduction` | `2b032a77` |
 | `h3-speed/decode-progress` | `79caf7b1` |
 | `h3-speed/facts` | `72334943` |
