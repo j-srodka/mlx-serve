@@ -4,8 +4,6 @@ const std = @import("std");
 const dit_stream = @import("dit_stream.zig");
 const te_stream = @import("te_stream.zig");
 
-const gib = 1024 * 1024 * 1024;
-
 pub const Verdict = enum { ok, busy, cannot };
 
 pub const Report = struct {
@@ -19,6 +17,61 @@ pub const Report = struct {
     mac_can_give_gib: f64,
     message: []const u8,
 };
+
+const gib: u64 = 1024 * 1024 * 1024;
+
+/// Peak working-set bytes for a streamed run (encode, denoise, decode — max stage, 10% margin).
+pub fn stagedPeakBytes(
+    a: std.mem.Allocator,
+    dit_path: []const u8,
+    num_layers: u32,
+    rows: u32,
+    width: u32,
+    height: u32,
+    frames: u32,
+    te_header: *const dit_stream.Index,
+    vae_file_bytes: u64,
+    lora_bytes: u64,
+) !u64 {
+    const passes = try computePasses(a, dit_path, num_layers, rows, width, height, frames, te_header, vae_file_bytes, lora_bytes);
+    const peak_gib = @max(passes.encode_gib, @max(passes.denoise_gib, passes.decode_gib));
+    return @intFromFloat(peak_gib * @as(f64, @floatFromInt(gib)));
+}
+
+const Passes = struct {
+    encode_gib: f64,
+    denoise_gib: f64,
+    decode_gib: f64,
+};
+
+fn computePasses(
+    a: std.mem.Allocator,
+    dit_path: []const u8,
+    num_layers: u32,
+    rows: u32,
+    width: u32,
+    height: u32,
+    frames: u32,
+    te_header: *const dit_stream.Index,
+    vae_file_bytes: u64,
+    lora_bytes: u64,
+) !Passes {
+    var dit_h = try dit_stream.scanHeader(a, dit_path);
+    defer dit_h.deinit();
+    var plan = try dit_stream.planStreamed(a, &dit_h, num_layers, .{ .pipeline = true });
+    defer plan.deinit(a);
+
+    const te_layer_bytes = te_stream.maxLayerBytes(te_header);
+    const gib_f: f64 = @floatFromInt(gib);
+    const encode_gib = (@as(f64, @floatFromInt(te_layer_bytes)) + 0.30 * gib_f) / gib_f * 1.10;
+    const slot_bytes = 3 * plan.block_stream_bytes;
+    const denoise_weights = plan.non_block_bytes + slot_bytes + lora_bytes;
+    const denoise_gib = (@as(f64, @floatFromInt(denoise_weights)) / gib_f + 0.185 * @as(f64, @floatFromInt(rows)) / 1000.0) * 1.10;
+    const mp = @as(f64, @floatFromInt(width * height)) / 1e6;
+    const decode_work = 1.30 + 2.55 * mp;
+    const decode_gib = (@as(f64, @floatFromInt(vae_file_bytes)) / gib_f + decode_work + @as(f64, @floatFromInt(frames * width * height * 3)) / gib_f) * 1.10;
+    return .{ .encode_gib = encode_gib, .denoise_gib = denoise_gib, .decode_gib = decode_gib };
+}
 
 /// Staged streaming peak: encode (text encoder max layer), denoise (non-block + 3 slots), decode (video VAE).
 pub fn admit(
@@ -35,31 +88,24 @@ pub fn admit(
     host_avail: u64,
     ram_bytes: u64,
 ) !Report {
+    const passes = try computePasses(a, dit_path, num_layers, rows, width, height, frames, te_header, vae_file_bytes, lora_bytes);
+    const peak_pass, const peak_gib = if (passes.encode_gib >= passes.denoise_gib and passes.encode_gib >= passes.decode_gib)
+        .{ "encode", passes.encode_gib }
+    else if (passes.denoise_gib >= passes.decode_gib)
+        .{ "denoise", passes.denoise_gib }
+    else
+        .{ "decode", passes.decode_gib };
+
     var dit_h = try dit_stream.scanHeader(a, dit_path);
     defer dit_h.deinit();
     var plan = try dit_stream.planStreamed(a, &dit_h, num_layers, .{ .pipeline = true });
     defer plan.deinit(a);
 
-    const te_layer_bytes = te_stream.maxLayerBytes(te_header);
-    const encode_gib = (@as(f64, @floatFromInt(te_layer_bytes)) + 0.30 * gib) / gib * 1.10;
-    const slot_bytes = 3 * plan.block_stream_bytes;
-    const denoise_weights = plan.non_block_bytes + slot_bytes + lora_bytes;
-    const denoise_gib = (@as(f64, @floatFromInt(denoise_weights)) / gib + 0.185 * @as(f64, @floatFromInt(rows)) / 1000.0) * 1.10;
-    const mp = @as(f64, @floatFromInt(width * height)) / 1e6;
-    const decode_work = 1.30 + 2.55 * mp;
-    const decode_gib = (@as(f64, @floatFromInt(vae_file_bytes)) / gib + decode_work + @as(f64, @floatFromInt(frames * width * height * 3)) / gib) * 1.10;
-
-    const peak_pass, const peak_gib = if (encode_gib >= denoise_gib and encode_gib >= decode_gib)
-        .{ "encode", encode_gib }
-    else if (denoise_gib >= decode_gib)
-        .{ "denoise", denoise_gib }
-    else
-        .{ "decode", decode_gib };
-
-    const ram_gib = @as(f64, @floatFromInt(ram_bytes)) / gib;
+    const gib_f: f64 = @floatFromInt(gib);
+    const ram_gib = @as(f64, @floatFromInt(ram_bytes)) / gib_f;
     const reserve = @max(6.0, ram_gib / 8.0);
     const can_give = ram_gib - reserve;
-    const free_gib = @as(f64, @floatFromInt(host_avail)) / gib;
+    const free_gib = @as(f64, @floatFromInt(host_avail)) / gib_f;
 
     const verdict: Verdict = if (peak_gib > can_give)
         .cannot
@@ -76,9 +122,9 @@ pub fn admit(
 
     return .{
         .verdict = verdict,
-        .dit_total_gib = @as(f64, @floatFromInt(plan.dit_total_bytes)) / gib,
-        .block_stream_gib = @as(f64, @floatFromInt(plan.block_stream_bytes)) / gib,
-        .non_block_gib = @as(f64, @floatFromInt(plan.non_block_bytes)) / gib,
+        .dit_total_gib = @as(f64, @floatFromInt(plan.dit_total_bytes)) / gib_f,
+        .block_stream_gib = @as(f64, @floatFromInt(plan.block_stream_bytes)) / gib_f,
+        .non_block_gib = @as(f64, @floatFromInt(plan.non_block_bytes)) / gib_f,
         .peak_pass = peak_pass,
         .peak_gib = peak_gib,
         .free_now_gib = free_gib,
@@ -99,6 +145,16 @@ pub fn formatJson(a: std.mem.Allocator, r: Report) ![]u8 {
         r.mac_can_give_gib,
         r.message,
     });
+}
+
+test "stagedPeakBytes: streamed activation term below ROW_BYTES canvas bill" {
+    const config = @import("config.zig");
+    const rows: u32 = 7099;
+    const stream_act_gib = 0.185 * @as(f64, @floatFromInt(rows)) / 1000.0 * 1.10;
+    const resident_act = config.activationBytes(rows, 0);
+    const stream_act = @as(u64, @intFromFloat(stream_act_gib * @as(f64, @floatFromInt(gib))));
+    try std.testing.expect(stream_act < resident_act);
+    try std.testing.expect(stream_act < 2 * gib);
 }
 
 test "admission: formatJson includes verdict and peak_pass" {

@@ -865,27 +865,68 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     const mem = memNow(req);
     const plan = residentFor(e, dir, activations, mem);
     if (plan == null) {
-        // A two-time DiT's AdaLN takes a 16-wide embedding: precompute frees next to nothing of it.
-        const dit = config.ditResidentBytes(config.ditFileBytes(dir, &e.machine), two_time == null) + (if (turbo) dir.fileBytes("turbo_lora.safetensors") else 0);
-        const bill = config.canvasBill(dit, activations, mem.host_avail, mem.gpu_limit, mem.gpu_active, mlx.cudaAvailable());
         const up_ws = if (has_latent_upscale) upscaler.workingSetBytes(0, height / h3.VAE_SPATIAL, width / h3.VAE_SPATIAL, shape.latent_t) else 0;
-        const need = bill.need + up_ws;
         const skip_bill = abi.skipMemPreflight(req.machine orelse &abi.Machine{});
-        if (config.refuseStagedCanvasBill(dit, need, bill.avail, skip_bill)) {
+        const avail = config.availBytes(mem.host_avail, mem.gpu_limit, mem.gpu_active);
+        const need, const bill_dit = if (dit_streaming) blk: {
+            const dit_path = e.path("transformer.safetensors") catch return job.failure(error.OutOfMemory, "out of memory");
+            defer gpa.free(dit_path);
+            const te_path = e.path("text_encoder.safetensors") catch return job.failure(error.OutOfMemory, "out of memory");
+            defer gpa.free(te_path);
+            var te_h = dit_stream_mod.scanHeader(gpa, te_path) catch return bad("text_encoder header unreadable");
+            defer te_h.deinit();
+            var lora_bytes: u64 = 0;
+            if (turbo) lora_bytes += dir.fileBytes("turbo_lora.safetensors");
+            for (e.lora_paths[0..e.lora_n]) |lp| {
+                const f = std.Io.Dir.openFileAbsolute(io, lp, .{}) catch continue;
+                const st = f.stat(io) catch {
+                    f.close(io);
+                    continue;
+                };
+                f.close(io);
+                lora_bytes += st.size;
+            }
+            const peak = admission_mod.stagedPeakBytes(
+                gpa,
+                dit_path,
+                e.geometry.dit.num_layers,
+                @intCast(rows),
+                width,
+                height,
+                shape.frame_count,
+                &te_h,
+                dir.fileBytes("video_vae.safetensors"),
+                lora_bytes,
+            ) catch return job.failure(error.OutOfMemory, "out of memory");
+            break :blk .{ peak + up_ws, peak };
+        } else blk: {
+            const dit = config.ditResidentBytes(config.ditFileBytes(dir, &e.machine), two_time == null) + (if (turbo) dir.fileBytes("turbo_lora.safetensors") else 0);
+            const bill = config.canvasBill(dit, activations, mem.host_avail, mem.gpu_limit, mem.gpu_active, mlx.cudaAvailable());
+            break :blk .{ bill.need + up_ws, dit };
+        };
+        if (config.refuseStagedCanvasBill(bill_dit, need, avail, skip_bill)) {
             const gb = 1024.0 * 1024.0 * 1024.0;
+            if (dit_streaming) {
+                return req.refuseFmt(.unsupported, "the canvas does not fit in memory: use a smaller canvas or fewer frames", "{d}x{d} x {d} frames needs ~{d:.1} GB at the streamed memory budget but {d:.1} GB is available: use a smaller canvas or fewer frames", .{
+                    width, height, shape.frame_count,
+                    @as(f64, @floatFromInt(need)) / gb,
+                    @as(f64, @floatFromInt(avail)) / gb,
+                });
+            }
             const cache = bcast_row > 0;
+            const dit = bill_dit;
             return req.refuseFmt(.unsupported, "the canvas does not fit in memory: use a smaller canvas or fewer frames", "{d}x{d} x {d} frames needs ~{d:.1} GB ({d:.1} GB DiT{s} + {d:.1} GB for {d} sequence rows{s}) but {d:.1} GB is available: use a smaller canvas or fewer frames{s}", .{
-                width,                                              height,                                    shape.frame_count,
-                @as(f64, @floatFromInt(need)) / gb,                 @as(f64, @floatFromInt(dit)) / gb,         if (mlx.cudaAvailable()) " paged to RAM" else "",
-                @as(f64, @floatFromInt(activations)) / gb,          rows,                                      if (cache) " with the fast recipe's attention cache" else "",
-                @as(f64, @floatFromInt(bill.avail)) / gb,           if (cache) ", or \"turbo\", which keeps no attention cache" else "",
+                width, height, shape.frame_count,
+                @as(f64, @floatFromInt(need)) / gb, @as(f64, @floatFromInt(dit)) / gb, if (mlx.cudaAvailable()) " paged to RAM" else "",
+                @as(f64, @floatFromInt(activations)) / gb, rows, if (cache) " with the fast recipe's attention cache" else "",
+                @as(f64, @floatFromInt(avail)) / gb, if (cache) ", or \"turbo\", which keeps no attention cache" else "",
             });
         }
-        if (skip_bill and dit > 0 and bill.avail > 0 and need > bill.avail) {
+        if (skip_bill and bill_dit > 0 and avail > 0 and need > avail) {
             const gb: f64 = 1024.0 * 1024.0 * 1024.0;
             log.warn("[minimax-h3] canvas bill skipped ({d}x{d} x {d}f billed ~{d:.1} GB, {d:.1} GB available): --skip-mem-preflight — uncatchable OOM mid-step is possible\n", .{
                 width, height, shape.frame_count,
-                @as(f64, @floatFromInt(need)) / gb, @as(f64, @floatFromInt(bill.avail)) / gb,
+                @as(f64, @floatFromInt(need)) / gb, @as(f64, @floatFromInt(avail)) / gb,
             });
         }
     }
