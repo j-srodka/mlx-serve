@@ -10,7 +10,7 @@ Worktree: `/Users/jsrodka/Github/mlx-serve-speed`. Owner guardrails: one render 
 | 12 | `h3-speed/base` | **ok** | **17.51 GiB** | **10.05 s/step**, wall **81.9 s** | `baselines/416-metrics.json` |
 | 11 | `h3-speed/block-streaming` | **ok** | **5.67 GiB** | **14.55 s/step** (+9.4% vs **10**); 114.4 GiB read | `stream/11-*` |
 | 13 | `h3-speed/block-streaming` | **ok** | **5.63 GiB** | **10.48 s/step** (+4.3% vs **12**) | `stream/13-*` |
-| 14 | `h3-speed/block-streaming` | **ok** (needs **re-run**) | **5.20 GiB** | **17.79 s/step** (+22.3% vs **11**) | Done with `--skip-mem-preflight`; **re-run without skip** after `c43d9d70` staged canvas bill (Splash must already listen on :8000) |
+| 14 | `h3-speed/block-streaming` | **ok** (no skip-mem) | **4.95 GiB** | **18.77 s/step** (+29% vs **11** 14.55 s) | Splash :8000 left running. Load billed **7.80 GB** vs 17 GB avail. Artifacts `block-streaming/864-beside-splash-noskip-*` |
 | 15 | `h3-speed/block-streaming` | **admission pending** | — | — | Prior **cannot** (~45 GB resident bill). `stagedPeakBytes` wired in `c43d9d70` — re-check `admission_only` then full render if **ok** |
 | 1 | `h3-speed/decode-progress` | **ok** (prior session) | — | decode chunks in log/SSE | — |
 | 2, 3, 5 | `h3-speed/layers` | **ok** (prior) | load-only bills | req **5** quality ~15 dB vs baseline (layers) | — |
@@ -55,11 +55,9 @@ Request **9** vs restored baseline **12** (`baselines/416-stills` from git `749f
 - **Streaming quality (CPU, 2026-12-09):** `stream/11-stills` vs restored `baselines/864-stills` and `stream/13-stills` vs `baselines/416-stills` (first/middle/last): **PSNR ∞**, **SSIM 1.0** on all six comparisons (bit-identical).
 - **REQUEST 11**: 864×480×56, 6 steps, seed 7, Turbo v4, `dit_streaming` — **14.55 s/step**, peak RSS **5.67 GiB**, 114.4 GiB read, 56-frame mp4.
 - **REQUEST 13**: 416×768×56, streamed — **10.48 s/step** (**+4.3%** vs **12**), RSS **5.63 GiB** — `stream/13-*`.
-- **REQUEST 14** — same body as **11**, Splash left up on :8000 (python 10570 + engine 10578). Did not start/stop Splash. mlx-serve stopped on 8097 after.
-  - First start **failed load** (server billed staged **~26.3 GB**, available **17.4 GB**). Retry with `--skip-mem-preflight` (canvas bill ~24.9 GB skipped; log warns OOM possible).
-  - **ok** — mean **17 786 ms/step** (**+22.3%** vs **11**), wall **136.3 s**, peak mlx-serve RSS **5.20 GiB** (&lt; 8 GiB accept gate), swap Δ **0**, 56 frames, stream read **114.4 GiB**, dit resident **2.83 GB**.
-  - RSS beside Splash (tsv): mlx-serve peak **5.05 GiB** sampled; Splash python **0.024 GiB** + engine **2.214 GiB** (**2.24 GiB** sum). Combined ~**7.4 GiB**.
-  - Artifacts: `reports/h3-speed/block-streaming/864-beside-splash-*`.
+- **REQUEST 14** — same body as **11**, Splash already on :8000 (never started/stopped). mlx-serve on 8097 only.
+  - Prior run needed `--skip-mem-preflight` because **load** billed full TE **~26.3 GB**. `billLoad` now uses `streamedLoadPeakBytes` when `MLX_SERVE_H3_RESIDENT=0`.
+  - **Re-run 2026-12-09, no skip:** load `[preflight] media peak ~7.80 GB`, available **17.00 GB**. Generate **ok**. Mean **18 766 ms/step**, wall **142.3 s**, peak RSS **4.95 GiB** (&lt; 8 GiB), swap Δ **0**, 56 frames, 114.4 GiB stream read, dit **2.83 GB**. Artifacts `864-beside-splash-noskip-*`.
 - **REQUEST 15** (768²×362, `fast` off, `dit_streaming`): prior `admission_only` **cannot** (~45 GB) used resident `ROW_BYTES`. After **`c43d9d70`**, re-post `bodies/req15-x1-admission.json` then full render if verdict **ok**/**busy** with honest peak (~single-digit–low-teens GiB).
 
 ## Preflight / memory
@@ -71,13 +69,13 @@ Request **9** vs restored baseline **12** (`baselines/416-stills` from git `749f
 
 | Req | Reason |
 |-----|--------|
-| 14 re-run | Need Splash on :8000 + ≥30 GiB; verify load **without** `--skip-mem-preflight` on `c43d9d70` |
+| 14 re-run | **done** without `--skip-mem-preflight` (load 7.80 GB; RSS 4.95 GiB) |
 | 15 | Re-check admission after bill fix; full clip if **ok** |
 | 7, 9 re-GPU | Wait for log proof on a short job first |
 
 ## Open blocker for parent
 
-1. Re-run **14** on `c43d9d70` beside Splash, **no** `--skip-mem-preflight`.
+1. **14 done** without `--skip-mem-preflight`.
 2. **15:** admission JSON then clip if honest peak.
 3. **7/9:** one streamed or resident smoke with `token_reduction: true` and confirm log `rows=N→M` before accepting a perf A/B.
 

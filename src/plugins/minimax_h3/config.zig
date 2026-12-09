@@ -170,10 +170,25 @@ pub fn ditFileBytes(dir: *const abi.PackDir, m: *const abi.Machine) u64 {
     return pack_bytes.ditBytes(dir, m.w8a8 and !m.ane_video);
 }
 
+/// Load peak when DiT/TE stream (`MLX_SERVE_H3_RESIDENT=0`): one TE layer, non-block DiT + 3 slots, full VAEs.
+pub fn streamedLoadPeakBytes(te: u64, dit_file: u64, video_vae: u64, audio_vae: u64, lora: u64) u64 {
+    const gib: u64 = 1024 * 1024 * 1024;
+    const te_layer = te / 40 + (3 * gib / 10);
+    const slot = dit_file / 50;
+    const dit = dit_file / 8 + 3 * slot + lora;
+    return peakBytes(te_layer, dit, video_vae, audio_vae);
+}
+
 /// The staged plan's peak; the Turbo LoRA (when shipped) rides the DiT term at full size.
 pub fn billLoad(dir: *const abi.PackDir, m: *const abi.Machine) callconv(.c) u64 {
-    const dit = ditResidentBytes(ditFileBytes(dir, m), true) + dir.fileBytes("turbo_lora.safetensors");
-    return peakBytes(dir.fileBytes("text_encoder.safetensors"), dit, dir.fileBytes("video_vae.safetensors"), dir.fileBytes("audio_vae.safetensors"));
+    const te = dir.fileBytes("text_encoder.safetensors");
+    const dit_file = ditFileBytes(dir, m);
+    const lora = dir.fileBytes("turbo_lora.safetensors");
+    const vv = dir.fileBytes("video_vae.safetensors");
+    const av = dir.fileBytes("audio_vae.safetensors");
+    if (!residentEnabled()) return streamedLoadPeakBytes(te, dit_file, vv, av, lora);
+    const dit = ditResidentBytes(dit_file, true) + lora;
+    return peakBytes(te, dit, vv, av);
 }
 
 /// No reserve beyond the model's own estimate (legacy set none): the step itself refuses a canvas that does not fit,
@@ -217,6 +232,17 @@ test "h3 staged-residency peak bills the BIGGEST stage, never a sum of disjoint 
     // vs the DiT's 11.44 at 832x480 x 22 frames), not the DiT plus a worst-case canvas.
     const te4: u64 = 15_804_791_921;
     try std.testing.expectEqual(te4, peakBytes(te4, ditResidentBytes(18_698_813_290, true) + 779_849_816, 5_207_808_496, 605_254_808));
+}
+
+test "streamedLoadPeakBytes: under full TE staged peak and under 12 GB for 8-bit sizes" {
+    const GB: u64 = 1024 * 1024 * 1024;
+    const te: u64 = 26 * GB;
+    const dit: u64 = 18 * GB;
+    const resident = peakBytes(te, ditResidentBytes(dit, true), 5 * GB, 1 * GB);
+    const streamed = streamedLoadPeakBytes(te, dit, 5 * GB, 1 * GB, 0);
+    try std.testing.expect(streamed < resident);
+    try std.testing.expect(streamed < 12 * GB);
+    try std.testing.expect(streamed > 2 * GB);
 }
 
 test "h3 request rows: latent frames on the 32-pixel grid, stereo audio, one frame of rows per keyframe" {
