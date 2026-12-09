@@ -19,7 +19,7 @@ Worktree: `/Users/jsrodka/Github/mlx-serve-speed`. Owner guardrails: serializati
 | 9 | `h3-speed/token-reduction` | **skipped** | — | — | Same as 7 |
 | 16–19 | `h3-speed/facts` | **skipped** | — | — | Memory |
 
-**Current worktree branch:** `h3-speed/token-reduction` @ `8833e736`.
+**Current worktree branch:** `h3-speed/token-reduction` @ `73bf808`.
 
 **Binary:** `zig-out/bin/mlx-serve` last linked on `h3-speed/block-streaming` tree (54.8 MB); must rebuild per branch before renders.
 
@@ -75,7 +75,7 @@ Prior engineering notes (Sema, branch SHAs, facts/layers/decode-progress detail)
 |--------|------|
 | `h3-speed/block-streaming` | `e201a81c` (+ docs commits possible) |
 | `h3-speed/layers` | `264633df` |
-| `h3-speed/token-reduction` | `8833e736` |
+| `h3-speed/token-reduction` | `73bf808` |
 | `h3-speed/decode-progress` | `79caf7b1` |
 | `h3-speed/facts` | `72334943` |
 | `h3-speed/base` | `295ca209` |
