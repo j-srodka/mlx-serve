@@ -19,6 +19,9 @@ const h3 = @import("h3.zig");
 const upscaler = @import("upscaler.zig");
 const vsa = @import("vsa.zig");
 const h3_refmod = @import("../../h3_refmod.zig");
+const dit_stream_mod = @import("dit_stream.zig");
+const te_stream = @import("te_stream.zig");
+const admission_mod = @import("admission.zig");
 const model_mod = @import("../../sdk/weights/load.zig");
 const vae_mod = @import("vae.zig");
 const audio_mod = @import("audio.zig");
@@ -693,6 +696,14 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     } else
         stepsIn(&b, if (turbo) 4 else 30, 1, 100) orelse return bad("'steps' must be in [1,100]");
     const seed = b.uint("seed") orelse 0;
+    const dit_streaming = b.flag("dit_streaming");
+    const admission_only = b.flag("admission_only");
+    if (dit_streaming and @import("../../sdk/blocks/dit/w8a8.zig").w8a8State().enabled)
+        return Verdict.named(.unsupported, "dit_streaming cannot be used with int8 DiT weights (--w8a8)");
+    if (dit_streaming and e.vsa != null)
+        return Verdict.named(.unsupported, "dit_streaming does not support VSA (FastH3 Omni) packs");
+    if (dit_streaming and two_time != null)
+        return bad("dit_streaming does not support factored two-time packs");
     const requested_frames = u32Field(&b, "num_frames", 56);
     if (width % 32 != 0 or height % 32 != 0) return bad("width and height must be multiples of 32");
     if (turbo and steps < 4) return bad("turbo needs at least 4 steps (the distillation's own floor, and its default)");
@@ -857,29 +868,79 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     const rows = config.requestRows(width, height, shape.frame_count, @intCast(kfs.n)) + h3.refCondRows(ref_blocks);
     const activations = config.activationBytes(rows, bcast_row);
     const mem = memNow(req);
-    const plan = residentFor(e, dir, activations, mem);
+    const plan = if (dit_streaming) null else residentFor(e, dir, activations, mem);
     if (plan == null) {
-        // A two-time DiT's AdaLN takes a 16-wide embedding: precompute frees next to nothing of it.
-        const dit = config.ditResidentBytes(config.ditFileBytes(dir, &e.machine), two_time == null) + (if (turbo) dir.fileBytes("turbo_lora.safetensors") else 0);
-        const bill = config.canvasBill(dit, activations, mem.host_avail, mem.gpu_limit, mem.gpu_active, mlx.cudaAvailable());
         const up_ws = if (has_latent_upscale) upscaler.workingSetBytes(0, height / h3.VAE_SPATIAL, width / h3.VAE_SPATIAL, shape.latent_t) else 0;
-        const need = bill.need + up_ws;
         const skip_bill = abi.skipMemPreflight(req.machine orelse &abi.Machine{});
-        if (config.refuseStagedCanvasBill(dit, need, bill.avail, skip_bill)) {
+        const need, const bill_avail, const bill_dit = if (dit_streaming) blk: {
+            const dit_path = e.path("transformer.safetensors") catch return job.failure(error.OutOfMemory, "out of memory");
+            defer gpa.free(dit_path);
+            const te_path = e.path("text_encoder.safetensors") catch return job.failure(error.OutOfMemory, "out of memory");
+            defer gpa.free(te_path);
+            var te_h = dit_stream_mod.scanHeader(gpa, te_path) catch return bad("text_encoder header unreadable");
+            defer te_h.deinit();
+            var lora_bytes: u64 = 0;
+            if (turbo) lora_bytes += dir.fileBytes("turbo_lora.safetensors");
+            for (e.lora_paths[0..e.lora_n]) |lp| {
+                const f = std.Io.Dir.openFileAbsolute(io, lp, .{}) catch continue;
+                const st = f.stat(io) catch {
+                    f.close(io);
+                    continue;
+                };
+                f.close(io);
+                lora_bytes += st.size;
+            }
+            if (dit_stream_mod.refuseUnsupportedPack(gpa, &te_h, e.geometry.dit.num_layers, e.vsa != null, two_time != null)) |why|
+                return Verdict.named(.unsupported, why);
+            var dit_h = dit_stream_mod.scanHeader(gpa, dit_path) catch return bad("transformer header unreadable");
+            defer dit_h.deinit();
+            if (dit_stream_mod.refuseUnsupportedPack(gpa, &dit_h, e.geometry.dit.num_layers, e.vsa != null, two_time != null)) |why|
+                return Verdict.named(.unsupported, why);
+            const peak = admission_mod.stagedPeakBytes(
+                gpa,
+                dit_path,
+                e.geometry.dit.num_layers,
+                @intCast(rows),
+                width,
+                height,
+                shape.frame_count,
+                &te_h,
+                dir.fileBytes("video_vae.safetensors"),
+                dir.fileBytes("audio_vae.safetensors"),
+                lora_bytes,
+                bcast_row,
+                te_stream.nonLayerBytes(&te_h),
+            ) catch return job.failure(error.OutOfMemory, "out of memory");
+            const avail_s = config.availBytes(mem.host_avail, mem.gpu_limit, mem.gpu_active);
+            break :blk .{ peak + up_ws, avail_s, peak };
+        } else blk: {
+            const dit = config.ditResidentBytes(config.ditFileBytes(dir, &e.machine), two_time == null) + (if (turbo) dir.fileBytes("turbo_lora.safetensors") else 0);
+            const bill = config.canvasBill(dit, activations, mem.host_avail, mem.gpu_limit, mem.gpu_active, mlx.cudaAvailable());
+            break :blk .{ bill.need + up_ws, bill.avail, dit };
+        };
+        if (config.refuseStagedCanvasBill(bill_dit, need, bill_avail, skip_bill)) {
             const gb = 1024.0 * 1024.0 * 1024.0;
+            if (dit_streaming) {
+                return req.refuseFmt(.unsupported, "the canvas does not fit in memory: use a smaller canvas or fewer frames", "{d}x{d} x {d} frames needs ~{d:.1} GB at the streamed memory budget but {d:.1} GB is available: use a smaller canvas or fewer frames", .{
+                    width, height, shape.frame_count,
+                    @as(f64, @floatFromInt(need)) / gb,
+                    @as(f64, @floatFromInt(bill_avail)) / gb,
+                });
+            }
             const cache = bcast_row > 0;
+            const dit = bill_dit;
             return req.refuseFmt(.unsupported, "the canvas does not fit in memory: use a smaller canvas or fewer frames", "{d}x{d} x {d} frames needs ~{d:.1} GB ({d:.1} GB DiT{s} + {d:.1} GB for {d} sequence rows{s}) but {d:.1} GB is available: use a smaller canvas or fewer frames{s}", .{
-                width,                                              height,                                    shape.frame_count,
-                @as(f64, @floatFromInt(need)) / gb,                 @as(f64, @floatFromInt(dit)) / gb,         if (mlx.cudaAvailable()) " paged to RAM" else "",
-                @as(f64, @floatFromInt(activations)) / gb,          rows,                                      if (cache) " with the fast recipe's attention cache" else "",
-                @as(f64, @floatFromInt(bill.avail)) / gb,           if (cache) ", or \"turbo\", which keeps no attention cache" else "",
+                width, height, shape.frame_count,
+                @as(f64, @floatFromInt(need)) / gb, @as(f64, @floatFromInt(dit)) / gb, if (mlx.cudaAvailable()) " paged to RAM" else "",
+                @as(f64, @floatFromInt(activations)) / gb, rows, if (cache) " with the fast recipe's attention cache" else "",
+                @as(f64, @floatFromInt(bill_avail)) / gb, if (cache) ", or \"turbo\", which keeps no attention cache" else "",
             });
         }
-        if (skip_bill and dit > 0 and bill.avail > 0 and need > bill.avail) {
+        if (skip_bill and bill_dit > 0 and bill_avail > 0 and need > bill_avail) {
             const gb: f64 = 1024.0 * 1024.0 * 1024.0;
             log.warn("[minimax-h3] canvas bill skipped ({d}x{d} x {d}f billed ~{d:.1} GB, {d:.1} GB available): --skip-mem-preflight — uncatchable OOM mid-step is possible\n", .{
                 width, height, shape.frame_count,
-                @as(f64, @floatFromInt(need)) / gb, @as(f64, @floatFromInt(bill.avail)) / gb,
+                @as(f64, @floatFromInt(need)) / gb, @as(f64, @floatFromInt(bill_avail)) / gb,
             });
         }
     }
@@ -1061,6 +1122,55 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
         }
     }
 
+    if (dit_streaming) {
+        var te_h = dit_stream_mod.scanHeader(gpa, paths.text_encoder) catch return bad("text_encoder header unreadable");
+        defer te_h.deinit();
+        var lora_bytes: u64 = 0;
+        if (turbo) lora_bytes += dir.fileBytes("turbo_lora.safetensors");
+        for (e.lora_paths[0..e.lora_n]) |lp| {
+            const f = std.Io.Dir.openFileAbsolute(io, lp, .{}) catch continue;
+            const st = f.stat(io) catch {
+                f.close(io);
+                continue;
+            };
+            f.close(io);
+            lora_bytes += st.size;
+        }
+        const rep = admission_mod.admit(
+            gpa,
+            paths.dit,
+            e.geometry.dit.num_layers,
+            @intCast(rows),
+            width,
+            height,
+            shape.frame_count,
+            &te_h,
+            dir.fileBytes("video_vae.safetensors"),
+            dir.fileBytes("audio_vae.safetensors"),
+            lora_bytes,
+            bcast_row,
+            te_stream.nonLayerBytes(&te_h),
+            mem.host_avail,
+            mem.total,
+        ) catch return job.failure(error.OutOfMemory, "admission failed");
+        if (admission_only) {
+            const body = admission_mod.formatJson(gpa, rep) catch return Verdict.refuse(.busy, "out of memory");
+            gpa.free(e.result);
+            e.result = body;
+            if (rep.verdict != .ok) return switch (rep.verdict) {
+                .busy => Verdict.named(.busy, rep.message),
+                .cannot => Verdict.named(.unsupported, rep.message),
+                .ok => unreachable,
+            };
+            return .ok;
+        }
+        if (rep.verdict != .ok) return switch (rep.verdict) {
+            .busy => Verdict.named(.busy, rep.message),
+            .cannot => Verdict.named(.unsupported, rep.message),
+            .ok => unreachable,
+        };
+    }
+
     var res = h3.generate(gpa, io, paths, .{
         .geometry = e.geometry,
         .resident = if (plan) |p| p.r else null,
@@ -1100,6 +1210,8 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
         .audio_only_steps_snap_from = audio_only_steps_snap_from,
         .keyframes = kfs.buf[0..kfs.n],
         .refs = refs.items,
+        .dit_streaming = dit_streaming,
+        .admission_only = admission_only,
     }, job.progressOf(progress), s) catch |err| return switch (err) {
         error.Cancelled => job.client_left,
         // The LoRA failures are the user's to fix, each with its own remedy.
@@ -1107,7 +1219,10 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
         error.BadLoraPath => bad("'lora_paths' must be absolute paths to .safetensors files"),
         error.TooManyLoras => bad("too many LoRA adapters (max 8, and turbo takes one of the slots)"),
         error.TurboLoraIncomplete => bad("turbo_lora.safetensors ships modules MiniMax-H3's DiT does not have — replace it with minimax_h3_turbo_4step_ema_ckpt850.safetensors from hf.co/larryvrh/MiniMax-H3-Turbo-Lora"),
-        else => job.failure(err, "MiniMax-H3 generation failed"),
+        else => {
+            log.warn("[minimax-h3] generate error: {}\n", .{err});
+            return job.failure(err, "MiniMax-H3 generation failed");
+        },
     };
     defer res.deinit();
     if (has_latent_out) {

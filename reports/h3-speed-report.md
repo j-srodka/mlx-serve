@@ -1,61 +1,92 @@
-# H3 speed report (updated 2026-12-08)
+# H3 speed report (updated 2026-12-09)
 
-Worktree: `/Users/jsrodka/Github/mlx-serve-speed`. Parent `mlx-serve` binary untouched. Preflight floor **30 GiB** `approx_free_gib` (48 GB Mac staged peak is max(~26 GB TE, ~22 GB DiT), not sum). Live **swap guard**: abort if swap used grows **>1.5 GiB** from baseline; stop server on 8097.
+Worktree: `/Users/jsrodka/Github/mlx-serve-speed`. Owner guardrails: no parent merge/push; one GPU render at a time; Splash untouched; preflight floor **30 GiB** for resident/streamed arms in this session.
 
-## REQUEST 10 root cause (prior partial run)
+## Part 1 — token-reduction smoke (req 7)
 
-Evidence in `reports/h3-speed/baselines/864-server.log` (aborted copy): denoise logged **steps 1–5/6** only; **`864-sse.txt` was 0 bytes**; no server OOM/kill line. Server defaults included **`Request timeout: 300s`** — step 5 wall time ~82 s, so stall timeout alone does not explain stop before step 6. **Most likely:** runner/session **SIGTERM** (or stop before SSE capture) mid-denoise; empty SSE fits kill before `curl` write or a server-only log without a client. **Runner fixes** (commit on `h3-speed/base` `62895b5f`+): `curl -N` SSE, **`mlx-serve --timeout 0`**, swap poll, `failure_reason` / `status` in metrics, preflight 30 GiB.
+| Field | Value |
+|-------|--------|
+| Branch | `h3-speed/token-reduction` @ `d68f7729` |
+| Build | `zig build -Doptimize=ReleaseFast` (after `git submodule update --init` for missing libs; `lib/mlx` still symlinked to parent mlx build) |
+| Preflight | `approx_free_gib=32.9` (≥ 30) |
+| Body | `reports/h3-speed/bodies/req7.json` — 864×480×56, 6 steps, seed 7, Turbo v4, `token_reduction: true`, `--resident` |
+| **Verdict** | **FAIL** (one GPU attempt; no retry) |
 
-**Retry REQUEST 10 (this session):** **ok** — 6/6 steps, 56 frames, wall **111.1 s**, mean step **13.29 s**, peak RSS **16.6 GiB** (process), swap Δ **0**, preflight **31.8 GiB**.
+### Log lines (token_reduction gate)
 
-## Render queue status
+```
+[minimax-h3] token_reduction plan rows=7099->3784
+[minimax-h3] token_reduction rows=7099->3784
+```
 
-| Req | Branch | Result | Wall s | Peak RSS GiB | Mean step ms | Swap Δ GiB | SSD stream GiB | PSNR | Notes |
-|-----|--------|--------|--------|--------------|--------------|------------|----------------|------|-------|
-| 10 | `h3-speed/base` @ `d4a0711`* | **ok** | 111.1 | 16.63 | 13289 | 0 | — | — | Resident baseline 864×480; metrics in `baselines/864-metrics.json` |
-| 12 | `h3-speed/base` | **ok** | 81.9 | 17.51 | 10051 | 0 | — | — | 416×768 baseline |
-| 11 | `h3-speed/block-streaming` | **failed** | 4.4 | 3.09 | — | 0 | — | — | `dit_streaming:true`; TE layer-streamed OK then `MiniMax-H3 generation failed` (no denoise steps) |
-| 13 | block-streaming | **skipped** | — | — | — | — | — | — | Blocked on 11 fix |
-| 14 | block-streaming + Splash | **skipped** | — | — | — | — | — | — | **Splash not listening on :8000** (policy: did not start Splash) |
-| 15 | block-streaming | **admission ok** | 1.2 | 0.04 | — | 0 | — | — | `admission_only`; SSE `verdict":"ok"`, `peak_gib":8.00`, `free_now_gib":36.99` |
-| 1 | `h3-speed/decode-progress` | **partial** | 110.7 | 19.13 | 13448 | 0 | — | — | Full render ok; **no `decode chunk` log lines** — binary not rebuilt on decode-progress (no `zig build` during render guardrail) |
-| 2 | `h3-speed/layers` | **aborted** | >600 | — | — | — | — | — | `--load-only` waited for dit log without POST; fixed on base (`H3_LOAD_ONLY` needs generate) — not re-run |
-| 3, 5 | layers | **skipped** | — | — | — | — | — | — | After 2 load-only A/B |
-| 7, 9 | `h3-speed/token-reduction` @ `13e5470b` | **skipped** | — | — | — | — | — | — | Gate: tests not re-run this session (`zig build` blocked); renders after baselines |
-| 16–19 | `h3-speed/facts` | **skipped** | — | — | — | — | — | — | CPU/unit; not started |
+Plan and step 0 show **M < N**, but only **one** step logged before failure — gate requires the line on **every** denoise step.
 
-\* `h3-speed/base` includes runner commits `62895b5f`, `d4a0711` (load-only POST fix).
+### Failure trace
 
-## Preflight / swap
+```
+[mlx] [broadcast_shapes] Shapes (3570,5376) and (6885,5376) cannot be broadcast. …/lib/mlxc-src/mlx/c/ops.cpp:31
+[gen] job failed: MiniMax-H3 generation failed
+```
 
-| Setting | Value |
-|---------|--------|
-| `preflight.sh` default `MIN_GIB` | **30** |
-| Rationale | Staged peak max(TE, DiT) on 48 GB Mac, not sum |
-| Swap abort threshold | **+1.5 GiB** vs `sysctl vm.swapusage` baseline |
-| This session swap baseline | ~**1.585 GiB** used — no aborts |
+Paired horizontal token layout (3784 rows) no longer matches tensor geometry still sized for 7099 rows on a subsequent op — broadcast failure, not quality regression. No PSNR run (job died on step 0).
 
-## Runner fix summary
+### Metrics snapshot
 
-- `reports/h3-speed/preflight.sh` — 30 GiB floor; `H3_PREFLIGHT_ALLOW_SPLASH=1` for req 14.
-- `reports/h3-speed/run_render.py` — preflight hook; swap guard thread; `curl` SSE; `--server-timeout 0`; RSS poll during curl; `status` / `failure_reason` / `sse_error`; **`--load-only` POSTs** (required for `MLX_SERVE_H3_LOAD_ONLY`).
+Peak RSS ~15.9 GiB; wall ~10.5 s to failure. Artifacts: `reports/h3-speed/token-reduction/req7-*`.
 
-## Blockers
+---
 
-1. **`dit_streaming` GPU path (11/13):** fails immediately after layer-streamed encode — needs debug on `h3-speed/block-streaming` (not admission: req 15 ok).
-2. **Req 14:** Splash must already be on **:8000**; was off.
-3. **Decode-progress metrics (req 1):** rebuild on `h3-speed/decode-progress` when builds allowed between renders.
-4. **Layers load-only (2–3):** re-run with fixed runner + `MLX_SERVE_H3_LOAD_ONLY=1`.
-5. **Token 7/9:** confirm `zig build test -Dtest-filter="token reduction"` on `13e5470b` then renders.
+## Part 2 — streaming review fixes
 
-## Branch SHAs (reference)
+| Field | Value |
+|-------|--------|
+| Branch | `h3-speed/block-streaming-review` (from `h3-speed/base`, **src/** only from `block-streaming`; **no** `lib/` symlinks) |
+| Review source | `streaming-review/review.md` findings 2–12 + pack refusals + finding 1 hygiene (base liblinks preserved) |
+| `zig build check` | **pass** (after fixes) |
+| Focused tests | `zig build test -Doptimize=ReleaseFast -Dtest-filter="dit stream\|te stream\|admission:"` → **23/23 OK** |
+| Full `zig build test` | Started; long-running alongside other work — memory fell to ~28 GiB during suite (see req 11) |
+| ReleaseFast binary | Rebuilt on review branch (base-pinned submodules + local `lib/mlx` symlink) |
+| req 11 streamed | **skipped** — after rebuild, preflight `approx_free_gib=28.0–28.1` < 30 GiB (full test + OS pressure). First attempt before rank fix returned `400 text_encoder header unreadable` (TE header rank ≠ 2); **fixed** in `metaToSpec` to index all ranks. Re-run blocked on RAM, not code. |
 
-| Branch | HEAD (session) |
-|--------|----------------|
-| `h3-speed/base` | `d4a0711` (runner) on `295ca209` code |
-| `h3-speed/block-streaming` | `a76c1ee4` |
-| `h3-speed/decode-progress` | `fd14fced` |
-| `h3-speed/layers` | `65fb825` |
-| `h3-speed/token-reduction` | `13e5470b` |
+### Review fixes landed (summary)
 
-Prior item write-ups (token MLX pairing, block-streaming TE layers, layers bill, facts) remain directionally valid where not contradicted above.
+| # | Area | Fix |
+|---|------|-----|
+| 2 | `te_stream` test | `.skip_vision = true` on vision assertion |
+| 3 | `dit_stream` | Read failures propagate (`DitStreamRead`); OOM on enqueue fails slot |
+| 4 | `scanHeader` | All tensors indexed; TE `maxLayerBytes` per-layer sum; non-2D shapes for admission |
+| 5 | `admission` | 6× slot bytes, bcast cache, TE embed + audio VAE in encode peak |
+| 6 | `plugin`/`config` | `dit_streaming` bypasses resident; `billLoad` no longer maps `H3_RESIDENT=0` → streamed bill alone |
+| 7 | `billRequest` | Non-zero streamed reserve from request JSON |
+| 8 | `BlockStreamer.init` | Join workers on partial fail; `loadDitStreaming` defers plan |
+| 9 | admission-only JSON | `formatJson` members only (no extra `{…}` wrap) |
+| 10–12 | hygiene | Header scan arena; atomic `read_ns`; staged path uses `canvasBill().avail` |
+| packs | refusals | VSA, two-time, non-affine block weights named when `dit_streaming` |
+
+---
+
+## Summary table (ideas)
+
+| # | Idea | Status | Speed | Memory | Quality | Merge? |
+|---|------|--------|-------|--------|---------|--------|
+| 3 | Token reduction | **req 7 fail** — MLX pairing engages then broadcast OOM on rows 3570 vs 6885 | — | — | not measured | no |
+| 4 | DiT block streaming | Review branch built; **req 11 not re-measured** (RAM) | prior ~11.9 s/step @ 864 | ~5.4 GiB RSS prior | prior stills = baseline | no |
+| 1 | Decode progress | prior GPU ok @ 864 (queue) | ~1.06× baseline step | — | byte-identical stills | pending queue |
+| 2 | Layers | prior 416 ok @ 1.43× step (queue) | 1.43× | lower RSS vs resident | byte-identical stills | no |
+| 5 | Facts | prior 864 stills ok (queue) | slight step win in log | — | vs baseline stills | optional |
+
+Fix ideas **1, 2, 5** in the old summary table incorrectly said “no render”; queue had prior **ok** runs — corrected above.
+
+## Render queue (req 7 / 9 / 11)
+
+| Req | Branch | This session |
+|-----|--------|----------------|
+| 7 | `token-reduction` | **fail** — see Part 1 |
+| 9 | `token-reduction` | not run (7 failed; no second GPU budget) |
+| 11 | `block-streaming-review` | **skipped** RAM < 30 GiB post-test; header scan fix landed |
+
+## Open items
+
+1. Fix token-reduction row geometry vs paired layout (7099→3784) so broadcast sees consistent shapes every step; re-run req 7 only.
+2. Free ≥30 GiB and run req **11** on `h3-speed/block-streaming-review` ReleaseFast; compare stills to `reports/h3-speed/baselines/864-stills` (bit-identical bar).
+3. Finish full `zig build test -Doptimize=ReleaseFast` when RAM allows; record total pass count in this file.
