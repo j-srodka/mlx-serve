@@ -2035,7 +2035,7 @@ test "minimax h3 vae live: encode->decode round trip preserves orientation" {
 
     const lat = try enc.encodeImage(img, a, s);
     defer _ = mlx.mlx_array_free(lat);
-    const pixels = try decode(&dec, lat, a, s);
+    const pixels = try decode(&dec, lat, a, s, null);
     defer _ = mlx.mlx_array_free(pixels);
     const pf = try astype(pixels, mlx.mlx_dtype.float32, s);
     defer _ = mlx.mlx_array_free(pf);
@@ -2140,7 +2140,7 @@ test "minimax h3 vae live: the Latent2RGB preview resembles the decoded frame" {
     preview.latentSliceToRgb(ctrl_map, lat_host, lt, lh, lw, 0, ctrl);
 
     // What the user eventually gets: the same latent through the real decoder.
-    const pixels = try decode(&dec, lat, a, s);
+    const pixels = try decode(&dec, lat, a, s, null);
     defer _ = mlx.mlx_array_free(pixels);
     const pf = try astype(pixels, mlx.mlx_dtype.float32, s);
     defer _ = mlx.mlx_array_free(pf);
