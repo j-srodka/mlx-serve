@@ -2024,9 +2024,62 @@ fn modRunsReduced(a: std.mem.Allocator, plan: *const tr_mod.Plan, runs: []const 
     return try list.toOwnedSlice(a);
 }
 
+fn shape2(x: mlx.mlx_array) struct { r: c_int, c: c_int } {
+    const shp = mlx.getShape(x);
+    return .{
+        .r = if (shp.len > 0) shp[0] else 0,
+        .c = if (shp.len > 1) shp[1] else 0,
+    };
+}
+
+/// Pending MLP output and the hidden state must be the same shape before a gated add.
+/// A domain change (pool or restore) that leaves `pend` behind broadcasts
+/// `(video_rows, hidden)` against the reduced slice and dies inside MLX.
+fn guardSameShape(h: mlx.mlx_array, other: mlx.mlx_array) !void {
+    const hs = mlx.getShape(h);
+    const os = mlx.getShape(other);
+    if (hs.len != os.len or (hs.len > 0 and hs[0] != os[0]) or (hs.len > 1 and hs[1] != os[1])) {
+        const hd = shape2(h);
+        const od = shape2(other);
+        log.err("[minimax-h3] token_reduction pending ({d},{d}) != hidden ({d},{d})\n", .{ od.r, od.c, hd.r, hd.c });
+        return error.TokenReductionShape;
+    }
+}
+
+fn ropeSeqLen(rope: RopeTables) u32 {
+    const shp = mlx.getShape(rope.cos);
+    const ax: usize = if (shp.len == 4) 1 else 0;
+    return @intCast(shp[ax]);
+}
+
+/// Row map and RoPE must describe the sequence `h` is on after a pool or restore.
+fn guardActiveMeta(rows: u32, row_mod: mlx.mlx_array, rope: RopeTables) !void {
+    if (row_mod.ctx != null) {
+        const shp = mlx.getShape(row_mod);
+        const n: u32 = if (shp.len == 0) 0 else @intCast(shp[0]);
+        if (n != rows) {
+            log.err("[minimax-h3] token_reduction row_mod {d} != rows {d}\n", .{ n, rows });
+            return error.TokenReductionShape;
+        }
+    }
+    if (rope.cos.ctx != null and ropeSeqLen(rope) != rows) {
+        log.err("[minimax-h3] token_reduction rope {d} != rows {d}\n", .{ ropeSeqLen(rope), rows });
+        return error.TokenReductionShape;
+    }
+}
+
+/// `owner` is the only handle freed. `fused.row_mod` is a borrowed alias, refreshed
+/// after the replacement exists so a failed build does not drop the live map.
+fn replaceOwnedRowMod(owner: *mlx.mlx_array, fused: *?FusedMod, next: mlx.mlx_array) void {
+    if (owner.ctx != null) _ = mlx.mlx_array_free(owner.*);
+    owner.* = next;
+    if (fused.*) |*f| f.row_mod = owner.*;
+}
+
 /// `h += pending` by the chain (`modGate`); the fallback for anything that is not the fused seam.
 fn applyPending(h: *mlx.mlx_array, pend: *?PendingGate, runs: []const ModRun, a: std.mem.Allocator, s: S) !void {
     var p = pend.* orelse return;
+    try guardSameShape(h.*, p.x);
     const h1 = try modGate(h.*, p.gate, p.x, runs, a, s);
     _ = mlx.mlx_array_free(h.*);
     h.* = h1;
@@ -2034,10 +2087,48 @@ fn applyPending(h: *mlx.mlx_array, pend: *?PendingGate, runs: []const ModRun, a:
     pend.* = null;
 }
 
+/// Fold the reduced pending MLP residual, then expand `h` and put runs, the row
+/// map, and RoPE back on the full sequence. Pending is an increment in the reduced
+/// domain: applying it after unpool broadcasts a short residual onto full video rows.
+fn restoreTokenDomain(
+    h: *mlx.mlx_array,
+    pend: *?PendingGate,
+    tr_state: *tr_mod.State,
+    plan: *const tr_mod.Plan,
+    full_runs: []const ModRun,
+    full_rope: RopeTables,
+    runs_active: *[]const ModRun,
+    reduced_owned: *?[]ModRun,
+    row_mod: *mlx.mlx_array,
+    fused: *?FusedMod,
+    paired_rope: *?RopeTables,
+    active_rope: *RopeTables,
+    a: std.mem.Allocator,
+    s: S,
+) !void {
+    try applyPending(h, pend, runs_active.*, a, s);
+    try tr_state.leaveBeforeRestore(h, plan, a, s);
+    const next_mod: ?mlx.mlx_array = if (fused.*) |_|
+        try buildRowMod(a, @intCast(mlx.getShape(h.*)[0]), full_runs)
+    else
+        null;
+    if (next_mod) |next| replaceOwnedRowMod(row_mod, fused, next);
+    if (reduced_owned.*) |rs| {
+        a.free(rs);
+        reduced_owned.* = null;
+    }
+    runs_active.* = full_runs;
+    if (paired_rope.*) |*r| r.deinit();
+    paired_rope.* = null;
+    active_rope.* = full_rope;
+    try guardActiveMeta(@intCast(mlx.getShape(h.*)[0]), row_mod.*, active_rope.*);
+}
+
 /// The seam between two sublayers: `h += pending` (when there is one), then
 /// `rmsnorm(h) * w * (1 + scale) + shift`. `h` is replaced and `pend` cleared. One dispatch when
 /// `add_norm.gateNormMod` serves the shape, the op chain it is bit-equal to otherwise.
 fn gateNormMod(h: *mlx.mlx_array, pend: *?PendingGate, w: mlx.mlx_array, shift: mlx.mlx_array, scale: mlx.mlx_array, fused: ?FusedMod, runs: []const ModRun, a: std.mem.Allocator, norm_eps: f32, s: S) !mlx.mlx_array {
+    if (pend.*) |p| try guardSameShape(h.*, p.x);
     if (fused) |f| {
         if (try add_norm.gateNormMod(h.*, if (pend.*) |g| .{ .x = g.x, .gate = g.gate } else null, w, scale, shift, f.row_mod, f.eps, s)) |o| {
             if (pend.*) |*p| {
@@ -3229,7 +3320,7 @@ pub const Model = struct {
         // output rides in `pend` until then.
         var pend: ?PendingGate = null;
         defer if (pend) |*p| p.deinit();
-        const row_mod = if (h3_glue.enabled()) try buildRowMod(a, @intCast(mlx.getShape(h.*)[0]), runs) else mlx.mlx_array{ .ctx = null };
+        var row_mod = if (h3_glue.enabled()) try buildRowMod(a, @intCast(mlx.getShape(h.*)[0]), runs) else mlx.mlx_array{ .ctx = null };
         defer if (row_mod.ctx != null) {
             _ = mlx.mlx_array_free(row_mod);
         };
@@ -3249,20 +3340,13 @@ pub const Model = struct {
         defer if (paired_rope) |*r| r.deinit();
 
         for (self.blocks, 0..) |*b, bi| {
+            if (tr_on and (bi == 4 or (tr_state.paired and bi == restore_bi))) {
+                const h_rows: u32 = @intCast(mlx.getShape(h.*)[0]);
+                const p_rows: u32 = if (pend) |p| @intCast(mlx.getShape(p.x)[0]) else 0;
+                log.info("[minimax-h3] token_reduction seam bi={d} h_rows={d} pend_rows={d}\n", .{ bi, h_rows, p_rows });
+            }
             if (tr_on and tr_state.paired and bi == restore_bi) {
-                try tr_state.leaveBeforeRestore(h, self.tr_plan.?, a, s);
-                if (reduced_runs_owned) |rs| {
-                    a.free(rs);
-                    reduced_runs_owned = null;
-                }
-                runs_active = runs;
-                if (fused) |*f| {
-                    _ = mlx.mlx_array_free(f.row_mod);
-                    f.row_mod = try buildRowMod(a, @intCast(mlx.getShape(h.*)[0]), runs);
-                }
-                if (paired_rope) |*r| r.deinit();
-                paired_rope = null;
-                active_rope = rope;
+                try restoreTokenDomain(h, &pend, &tr_state, self.tr_plan.?, runs, rope, &runs_active, &reduced_runs_owned, &row_mod, &fused, &paired_rope, &active_rope, a, s);
             }
             var mods: [6]mlx.mlx_array = undefined;
             var mods_owned = true;
@@ -3319,16 +3403,18 @@ pub const Model = struct {
                 try tr_state.enterAfterBlock3(h, self.tr_plan.?, a, s);
                 const after: u32 = @intCast(mlx.getShape(h.*)[0]);
                 if (after < before) {
-                    log.info("[minimax-h3] token_reduction rows={d}->{d}\n", .{ before, after });
+                    log.info("[minimax-h3] token_reduction rows={d}->{d} bi={d}\n", .{ before, after, bi });
                     reduced_runs_owned = try modRunsReduced(a, self.tr_plan.?, runs);
                     runs_active = reduced_runs_owned.?;
-                    if (fused) |*f| {
-                        _ = mlx.mlx_array_free(f.row_mod);
-                        f.row_mod = try buildRowModReduced(a, self.tr_plan.?, runs);
+                    if (fused != null) {
+                        const next = try buildRowModReduced(a, self.tr_plan.?, runs);
+                        replaceOwnedRowMod(&row_mod, &fused, next);
                     }
+                    const next_rope = try buildReducedRope(a, rope, self.tr_plan.?, s);
                     if (paired_rope) |*r| r.deinit();
-                    paired_rope = try buildReducedRope(a, rope, self.tr_plan.?, s);
+                    paired_rope = next_rope;
                     active_rope = paired_rope.?;
+                    try guardActiveMeta(after, row_mod, active_rope);
                 }
             }
         }
@@ -8652,6 +8738,217 @@ test "minimax h3: token reduction pairs 864x480 fox layout" {
     defer a.free(reduced);
     try testing.expect(reduced.len > 0);
     try testing.expectEqual(plan.reduced_rows, reduced[reduced.len - 1].end);
+}
+
+fn seqRope(a: std.mem.Allocator, n: u32) !RopeTables {
+    const buf = try a.alloc(f32, n);
+    defer a.free(buf);
+    for (buf, 0..) |*v, i| v.* = @floatFromInt(i);
+    const shape = [_]c_int{ 1, @intCast(n), 1, 1 };
+    return .{
+        .cos = mlx.mlx_array_new_data(buf.ptr, &shape, 4, .float32),
+        .sin = mlx.mlx_array_new_data(buf.ptr, &shape, 4, .float32),
+    };
+}
+
+fn copyI32(a: std.mem.Allocator, x: mlx.mlx_array, s: S) ![]i32 {
+    const c = try contig(x, s);
+    defer _ = mlx.mlx_array_free(c);
+    try mlx.check(mlx.mlx_array_eval(c));
+    const n: usize = @intCast(mlx.mlx_array_size(c));
+    const raw = mlx.mlx_array_data_int32(c) orelse return error.NoData;
+    return a.dupe(i32, raw[0..n]);
+}
+
+test "minimax h3: token reduction shape guard rejects a short pending residual" {
+    const a = testing.allocator;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var hbuf = [_]f32{ 1, 1, 2, 2, 3, 3 };
+    var h = mlx.mlx_array_new_data(&hbuf, &[_]c_int{ 3, 2 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(h);
+    var xbuf = [_]f32{ 1, 1, 2, 2 };
+    const x = mlx.mlx_array_new_data(&xbuf, &[_]c_int{ 2, 2 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(x);
+    var gbuf = [_]f32{ 1, 1 };
+    const g = mlx.mlx_array_new_data(&gbuf, &[_]c_int{ 1, 2 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(g);
+    var pend: ?PendingGate = PendingGate.init(x, g);
+    defer if (pend) |*p| p.deinit();
+    const runs = [_]ModRun{.{ .start = 0, .end = 3, .mod_row = 0 }};
+    try testing.expectError(error.TokenReductionShape, applyPending(&h, &pend, &runs, a, s));
+}
+
+test "minimax h3: token reduction applies pending before restore" {
+    const a = testing.allocator;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const prefix: u32 = 2;
+    const spatial_w: u32 = 3;
+    const video_rows: u32 = 3;
+    var plan = (try tr_mod.planFromLayout(a, .{
+        .seq_len = prefix + video_rows,
+        .video_target_start = prefix,
+        .video_rows = video_rows,
+        .latent_t = 1,
+        .latent_h = 2,
+        .latent_w = spatial_w * 2,
+    })) orelse return error.TestExpectedError;
+    defer plan.deinit(a);
+    try testing.expectEqual(@as(u32, 5), plan.full_rows);
+    try testing.expectEqual(@as(u32, 4), plan.reduced_rows);
+
+    var hbuf = [_]f32{ 1, 1, 3, 3, 10, 10, 20, 20, 30, 30 };
+    var h = mlx.mlx_array_new_data(&hbuf, &[_]c_int{ 5, 2 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(h);
+    var st: tr_mod.State = .{};
+    defer st.deinit();
+    try st.enterAfterBlock3(&h, &plan, a, s);
+    const pooled = try copyArrayF32(a, h, s);
+    defer a.free(pooled);
+    // Prefix identity, pair average 15, singleton 30. Both hidden columns match.
+    const pooled_expect = [_]f32{ 1, 1, 3, 3, 15, 15, 30, 30 };
+    for (pooled_expect, pooled) |want, got| try testing.expectApproxEqAbs(want, got, 1e-5);
+
+    var pbuf = [_]f32{ 0, 0, 0, 0, 4, 4, 8, 8 };
+    const px = mlx.mlx_array_new_data(&pbuf, &[_]c_int{ 4, 2 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(px);
+    var gbuf = [_]f32{ 0.25, 0.25 };
+    const gate = mlx.mlx_array_new_data(&gbuf, &[_]c_int{ 1, 2 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(gate);
+    var pend: ?PendingGate = PendingGate.init(px, gate);
+    defer if (pend) |*p| p.deinit();
+
+    const full_runs = [_]ModRun{.{ .start = 0, .end = 5, .mod_row = 0 }};
+    var reduced_owned: ?[]ModRun = try modRunsReduced(a, &plan, &full_runs);
+    defer if (reduced_owned) |rs| a.free(rs);
+    var runs_active: []const ModRun = reduced_owned.?;
+    var row_mod = try buildRowModReduced(a, &plan, &full_runs);
+    defer if (row_mod.ctx != null) {
+        _ = mlx.mlx_array_free(row_mod);
+    };
+    const eps = mlx.mlx_array_new_float(1e-6);
+    defer _ = mlx.mlx_array_free(eps);
+    var fused: ?FusedMod = .{ .row_mod = row_mod, .eps = eps };
+    var full_rope = try seqRope(a, plan.full_rows);
+    defer full_rope.deinit();
+    var paired: ?RopeTables = try buildReducedRope(a, full_rope, &plan, s);
+    defer if (paired) |*r| r.deinit();
+    var active = paired.?;
+
+    // Restored [1, 3 | 11, 21, 32] is the unpool of reduced [1, 3 | 16, 32]
+    // (pooled 15/30 plus gate 0.25 times pending 4/8). Dropping pend yields 10, 20, 30.
+    try restoreTokenDomain(&h, &pend, &st, &plan, &full_runs, full_rope, &runs_active, &reduced_owned, &row_mod, &fused, &paired, &active, a, s);
+    try testing.expect(pend == null);
+    try testing.expectEqual(@as(c_int, 5), mlx.getShape(h)[0]);
+    try testing.expectEqual(@as(c_int, 2), mlx.getShape(h)[1]);
+    const got = try copyArrayF32(a, h, s);
+    defer a.free(got);
+    const restored = [_]f32{ 1, 1, 3, 3, 11, 11, 21, 21, 32, 32 };
+    for (restored, got) |want, v| try testing.expectApproxEqAbs(want, v, 1e-4);
+    try testing.expectEqual(@as(u32, 5), runs_active[runs_active.len - 1].end);
+    const map = try copyI32(a, row_mod, s);
+    defer a.free(map);
+    try testing.expectEqual(@as(usize, 5), map.len);
+    for (map) |row| try testing.expectEqual(@as(i32, 0), row);
+    try testing.expectEqual(plan.full_rows, ropeSeqLen(active));
+
+    var wbuf = [_]f32{ 1, 1 };
+    const w = mlx.mlx_array_new_data(&wbuf, &[_]c_int{2}, 1, .float32);
+    defer _ = mlx.mlx_array_free(w);
+    var zbuf = [_]f32{ 0, 0 };
+    const scale = mlx.mlx_array_new_data(&zbuf, &[_]c_int{ 1, 2 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(scale);
+    const shift = mlx.mlx_array_new_data(&zbuf, &[_]c_int{ 1, 2 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(shift);
+    const normed = try gateNormMod(&h, &pend, w, shift, scale, fused, runs_active, a, 1e-6, s);
+    defer _ = mlx.mlx_array_free(normed);
+    try testing.expectEqual(@as(c_int, 5), mlx.getShape(normed)[0]);
+}
+
+test "minimax h3: token reduction req7 metadata round-trips through restore" {
+    const a = testing.allocator;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const prefix: u32 = 214;
+    const spatial_h: u32 = 15;
+    const spatial_w: u32 = 27;
+    const latent_t: u32 = 17;
+    const video_rows = latent_t * spatial_h * spatial_w;
+    var plan = (try tr_mod.planFromLayout(a, .{
+        .seq_len = prefix + video_rows,
+        .video_target_start = prefix,
+        .video_rows = video_rows,
+        .latent_t = latent_t,
+        .latent_h = spatial_h * 2,
+        .latent_w = spatial_w * 2,
+    })) orelse return error.TestExpectedError;
+    defer plan.deinit(a);
+    try testing.expectEqual(@as(u32, 7099), plan.full_rows);
+    try testing.expectEqual(@as(u32, 3784), plan.reduced_rows);
+    try testing.expectEqual(@as(u32, 3570), plan.reduced_rows - prefix);
+
+    const full_runs = [_]ModRun{
+        .{ .start = 0, .end = prefix, .mod_row = 1 },
+        .{ .start = prefix, .end = plan.full_rows, .mod_row = 0 },
+    };
+    const full_mod = try buildRowMod(a, plan.full_rows, &full_runs);
+    defer _ = mlx.mlx_array_free(full_mod);
+    const red_mod = try buildRowModReduced(a, &plan, &full_runs);
+    defer _ = mlx.mlx_array_free(red_mod);
+    const full_i = try copyI32(a, full_mod, s);
+    defer a.free(full_i);
+    const red_i = try copyI32(a, red_mod, s);
+    defer a.free(red_i);
+    try testing.expectEqual(plan.reduced_rows, @as(u32, @intCast(red_i.len)));
+    for (0..plan.reduced_rows) |ri| {
+        try testing.expectEqual(full_i[plan.pairs_first[ri]], red_i[ri]);
+    }
+
+    var full_rope = try seqRope(a, plan.full_rows);
+    defer full_rope.deinit();
+    var paired: ?RopeTables = try buildReducedRope(a, full_rope, &plan, s);
+    defer if (paired) |*r| r.deinit();
+    const full_cos = try copyArrayF32(a, full_rope.cos, s);
+    defer a.free(full_cos);
+    const red_cos = try copyArrayF32(a, paired.?.cos, s);
+    defer a.free(red_cos);
+    try testing.expectEqual(@as(usize, plan.reduced_rows), red_cos.len);
+    for (0..plan.reduced_rows) |ri| {
+        try testing.expectApproxEqAbs(full_cos[plan.pairs_first[ri]], red_cos[ri], 1e-5);
+    }
+
+    const zeros = try a.alloc(f32, plan.full_rows);
+    defer a.free(zeros);
+    @memset(zeros, 0);
+    var h = mlx.mlx_array_new_data(zeros.ptr, &[_]c_int{ @intCast(plan.full_rows), 1 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(h);
+    var st: tr_mod.State = .{};
+    defer st.deinit();
+    try st.enterAfterBlock3(&h, &plan, a, s);
+    var reduced_owned: ?[]ModRun = try modRunsReduced(a, &plan, &full_runs);
+    defer if (reduced_owned) |rs| a.free(rs);
+    var runs_active: []const ModRun = reduced_owned.?;
+    var row_mod = try buildRowModReduced(a, &plan, &full_runs);
+    defer if (row_mod.ctx != null) {
+        _ = mlx.mlx_array_free(row_mod);
+    };
+    const eps = mlx.mlx_array_new_float(1e-6);
+    defer _ = mlx.mlx_array_free(eps);
+    var fused: ?FusedMod = .{ .row_mod = row_mod, .eps = eps };
+    var active = paired.?;
+    var pend: ?PendingGate = null;
+    defer if (pend) |*p| p.deinit();
+    try restoreTokenDomain(&h, &pend, &st, &plan, &full_runs, full_rope, &runs_active, &reduced_owned, &row_mod, &fused, &paired, &active, a, s);
+
+    try testing.expectEqual(@as(c_int, 7099), mlx.getShape(h)[0]);
+    try testing.expect(pend == null);
+    try testing.expectEqual(plan.full_rows, runs_active[runs_active.len - 1].end);
+    try testing.expectEqual(plan.full_rows, ropeSeqLen(active));
+    try testing.expect(active.cos.ctx == full_rope.cos.ctx);
+    const back = try copyI32(a, row_mod, s);
+    defer a.free(back);
+    try testing.expectEqualSlices(i32, full_i, back);
 }
 
 test "minimax h3: timestep plan assigns modulation rows" {

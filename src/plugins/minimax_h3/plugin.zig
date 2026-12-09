@@ -699,10 +699,12 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     const distilled_for_speed = turbo or pdd_steps != null or two_time != null or audio_only;
     const fast_for_tr: ?bool = if (b.get("fast")) |v| (if (v == .bool) v.bool else null) else null;
     const speed_for_tr = h3.resolveSpeed(fast_for_tr, distilled_for_speed);
-    if (tr_mod.tokenReductionRefusal(width, height, layers, speed_for_tr.bcast_k > 0 or speed_for_tr.step_cache > 0)) |msg|
-        return Verdict.named(.unsupported, msg);
-    if (token_reduction and e.vsa != null)
-        return Verdict.named(.unsupported, "token_reduction cannot be combined with VSA sparse attention");
+    if (token_reduction) {
+        if (tr_mod.tokenReductionRefusal(width, height, layers, speed_for_tr.bcast_k > 0 or speed_for_tr.step_cache > 0)) |msg|
+            return Verdict.named(.unsupported, msg);
+        if (e.vsa != null)
+            return Verdict.named(.unsupported, "token_reduction cannot be combined with VSA sparse attention");
+    }
     const requested_frames = u32Field(&b, "num_frames", 56);
     if (width % 32 != 0 or height % 32 != 0) return bad("width and height must be multiples of 32");
     if (turbo and steps < 4) return bad("turbo needs at least 4 steps (the distillation's own floor, and its default)");
@@ -1654,6 +1656,8 @@ test "minimax_h3 plugin: a seeded clip on the tiny pack is deterministic JSON me
         .{ "{\"encode_only\":true,\"video_frames\":[],\"latent_out\":\"/tmp/x\"}", "'video_frames' needs at least 5 frames" },
 
         .{ "{\"prompt\":\"x\",\"width\":70}", "width and height must be multiples of 32" },
+        .{ "{\"prompt\":\"x\",\"token_reduction\":true}", "token_reduction is refused at 256x256 (8x8 tokens)" },
+        .{ "{\"prompt\":\"x\",\"width\":864,\"height\":480,\"token_reduction\":true}", "token_reduction cannot be combined with fast: true" },
         .{ "{\"prompt\":\"x\",\"steps\":0}", "'steps' must be in [1,100]" },
         .{ "{\"prompt\":\"x\",\"chain_windows\":7}", "chain_windows must be 1-6" },
         .{ "{\"prompt\":\"x\",\"latent_prefix_frames\":22,\"chain_windows\":1}", "latent_prefix_frames requires chain_windows > 1" },
