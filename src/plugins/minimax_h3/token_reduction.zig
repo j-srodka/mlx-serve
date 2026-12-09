@@ -332,13 +332,15 @@ test "token reduction plan odd width keeps singleton column" {
 test "token reduction restore parent maps pair siblings" {
     const a = testing.allocator;
     const vs: u32 = 10;
+    const spatial_w: u32 = 4;
+    const video_rows = 1 * 1 * spatial_w;
     const in: LayoutInput = .{
-        .seq_len = vs + 8,
+        .seq_len = vs + video_rows,
         .video_target_start = vs,
-        .video_rows = 8,
-        .latent_t = 2,
-        .latent_h = 4,
-        .latent_w = 8,
+        .video_rows = video_rows,
+        .latent_t = 1,
+        .latent_h = 2,
+        .latent_w = spatial_w * 2,
     };
     var plan = (try planFromLayout(a, in)).?;
     defer plan.deinit(a);

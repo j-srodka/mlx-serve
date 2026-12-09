@@ -1,68 +1,81 @@
 # H3 speed report (updated 2026-12-08)
 
-Worktree: `/Users/jsrodka/Github/mlx-serve-speed`. Base `h3-speed/base` @ `295ca209`. No GPU renders this session.
+Worktree: `/Users/jsrodka/Github/mlx-serve-speed`. Owner guardrails: serialization (no build during render; one render at a time), Splash policy for req 14, token gate for 7/9, ~40 GiB free for resident arms.
 
-## Summary table
+## Render queue status
+
+| Req | Branch (expected) | Run? | Peak RSS | Key timing | Blocker / notes |
+|-----|-------------------|------|----------|------------|-----------------|
+| 10 | `h3-speed/base` | **partial / not finished** | not recorded | steps 1–5 ≈ 13.6–14.9 s each (log); aborted before step 6 | Retry **blocked** (`approx_free_gib` 33.6 &lt; 38) |
+| 12 | `h3-speed/base` | **skipped** | — | — | Memory preflight; need 10 first |
+| 11 | `h3-speed/block-streaming` | **skipped** | — | — | Need baseline 10; memory |
+| 13 | `h3-speed/block-streaming` | **skipped** | — | — | Need baseline 12 |
+| 14 | `h3-speed/block-streaming` | **skipped** | — | — | Splash not listening on :8000 (did not start Splash) |
+| 15 | `h3-speed/block-streaming` | **skipped** | — | — | After 11; not started |
+| 1 | `h3-speed/decode-progress` | **skipped** | — | — | Memory |
+| 2, 3 | `h3-speed/layers` | **skipped** | — | — | Memory |
+| 5 | `h3-speed/layers` | **skipped** | — | — | Need baseline 10 |
+| 7 | `h3-speed/token-reduction` | **skipped** | — | — | Token gate green; blocked until baselines 10/12 complete |
+| 9 | `h3-speed/token-reduction` | **skipped** | — | — | Same as 7 |
+| 16–19 | `h3-speed/facts` | **skipped** | — | — | Memory |
+
+**Current worktree branch:** `h3-speed/token-reduction` @ `8833e736`.
+
+**Binary:** `zig-out/bin/mlx-serve` last linked on `h3-speed/block-streaming` tree (54.8 MB); must rebuild per branch before renders.
+
+## Summary table (ideas)
 
 | # | Idea | Status | Speed change | Memory change | Quality verdict | Recommend merge? |
 |---|------|--------|--------------|---------------|-----------------|------------------|
-| 4 | DiT block streaming + TE layers | built | — | unproven | — | no |
-| 1 | Decode-chunk progress | built | — | — | — | pending render |
-| 2 | Fewer layers | built (wire) | — | bill scaled | — | no |
-| 3 | Token reduction | MLX paired | — | — | unproven | no |
-| 5 | Facts | built (tests) | — | — | — | optional |
+| 4 | DiT block streaming | built, **unmeasured** | — | unproven | — | no |
+| 1 | Decode progress | built, **no render** | — | — | — | pending render |
+| 2 | Layers | built, **no render** | — | bill scaled (unit) | — | no |
+| 3 | Token reduction | MLX paired, **test gate green** | — | — | — | no (need 7/9 renders) |
+| 5 | Facts | built (unit), **no GPU repeatability** | — | — | — | optional |
 
-## Tests (this session)
+## Item 3: token reduction (gate for 7 / 9)
 
-| Command | Result |
-|---------|--------|
-| `zig build check` on `h3-speed/block-streaming` | **pass** (Sema); final link/test shard still hits missing `mlx/c/private/array.h` in expert-stream C++ shim |
-| `zig build check` on `h3-speed/layers` | **pass** (Sema); same kit/shim noise on `zig build test` link |
-| `zig build check` on `h3-speed/token-reduction` | **pass** (Sema) |
-| `zig build test -Doptimize=ReleaseFast -Dtest-filter="te stream"` | **35/35 passed** (filtered); kit WriteFile step failed afterward |
-| `zig build test -Doptimize=ReleaseFast -Dtest-filter="token reduction"` | filtered tests run; kit step failed (same shim) |
-| `dit stream` / `admission` in-file tests | compile via check; not re-counted green in isolation |
+- HEAD: `2b032a77` feat(h3): MLX horizontal token pairing for token_reduction (replaces hooks-only `11476bcb`).
+- `59668ed5`: not in this worktree history.
+- **Gate this session** (no server running):
+  - `zig build check` on `h3-speed/token-reduction`: **pass**
+  - `zig build test -Doptimize=ReleaseFast -Dtest-filter="token reduction"`: **75/75 passed** (fixed `restore parent maps pair siblings`: `LayoutInput` had `video_rows=8` vs latent grid implying 16 rows; `.?` on null plan crashed as SEGV under ReleaseFast)
+- **Requests 7 and 9 not run** — token tests green; still blocked until **baselines 10 and 12** finish and memory ≥ 38 GiB.
 
-Parent repo untouched (no symlink test workaround).
+## Item 4: block streaming (unchanged from prior doc)
 
-## Item 4: stream DiT blocks + TE layers
+- Branch: `h3-speed/block-streaming` @ `e201a81c` (see git for tip if docs commit ahead).
+- No streamed GPU renders this session (blocked on baselines + memory).
 
-- Branch: `h3-speed/block-streaming` @ **`e201a81c`**
-- What changed (since `ea5845d`): `te_stream.zig` (layer skip filter, `maxLayerBytes`); TE `loadEmbedOnly` + per-layer load in `encodeItemsOpt` when `dit_streaming`; admission on every `dit_streaming` generate (`busy` / `cannot` before load); admission JSON unit test
-- Memory: encode path no longer loads all 50 TE layers when streaming (one layer per forward); vision still loads tower when needed
-- Gaps: no GPU peak proof; DiT block forward parity test still header/plan only
-- Recommendation: memory render + in-file tests green on a machine with working kit MLX private headers
+## Preflight / memory
 
-## Item 1: decode-chunk progress
+- Resident renders use `reports/h3-speed/preflight.sh` (Splash off, port 8097 clear, ≥ 38 GiB approximate free+inactive).
+- Repeated reads: **~33–35 GiB** available on ~48 GiB machine — **below 40 GiB guardrail**, so no new resident load started after abort.
 
-- Branch: `h3-speed/decode-progress` @ **`79caf7b1`**
-- Unchanged this session
-- Recommendation: one short render with decode progress lines
+## Skips log
 
-## Item 2: fewer layers
+| Req | Reason |
+|-----|--------|
+| 10 (retry) | Insufficient free memory (~33–35 GiB &lt; 38 GiB threshold) |
+| 12–6, 1–5, 16–19 | Same memory gate and/or dependency on unfinished 10/12 |
+| 14 | Splash not resident on :8000 |
+| 7, 9 | Baselines 10/12 incomplete + memory gate |
 
-- Branch: `h3-speed/layers` @ **`264633df`**
-- What changed: `layers` JSON field; gate scores in `precomputeAdaln`; `block_mask` skip in `runBlocks` / `evalWeights`; dropped `BlockW` deinit; `ditBillForLayers`; `MLX_SERVE_H3_LOAD_ONLY` + `H3LoadOnly` early exit; geometry `activeDitBlocks` @ `eac3efad`
-- Recommendation: load-only memory A/B before merge; quality A/B at 45 layers
+## Open blocker for parent
 
-## Item 3: token reduction
+1. Free **~40 GiB** (quit Splash if ever started elsewhere, heavy apps) and re-run **REQUEST 10** on `h3-speed/base` (full rebuild), then 12, then block-streaming arms.
+2. Token reduction test gate is green; run 7/9 after baselines 10/12.
+3. For **REQUEST 14**, leave Splash up on :8000 before that render only.
 
-- Branch: `h3-speed/token-reduction` @ **(see commit below)**
-- What changed: h3c-style CPU maps + MLX pool (after block 3) / delta restore (block 30 or 40); `PackedLayout.tokenReductionLayoutInput`; refusals for VSA, split, fast/bcast; unit tests on maps (no GPU render)
-- Gaps: no denoise timing proof; ref2va-heavy layouts fail `planFromLayout` when video does not end the sequence; enter/leave skipped under row split/VSA (refused or disabled)
-- Recommendation: quality/speed A/B at 864×480 and 416×768 before merge claim
+Prior engineering notes (Sema, branch SHAs, facts/layers/decode-progress detail) remain valid below unchanged sections from earlier report pass where not contradicted above.
 
-## Item 5: facts
-
-- Branch: `h3-speed/facts` @ **`72334943`**
-- Unchanged this session
-
-## Branch SHAs
+## Branch SHAs (reference)
 
 | Branch | HEAD |
 |--------|------|
-| `h3-speed/block-streaming` | `e201a81c` |
+| `h3-speed/block-streaming` | `e201a81c` (+ docs commits possible) |
 | `h3-speed/layers` | `264633df` |
-| `h3-speed/token-reduction` | `2b032a77` |
+| `h3-speed/token-reduction` | `8833e736` |
 | `h3-speed/decode-progress` | `79caf7b1` |
 | `h3-speed/facts` | `72334943` |
+| `h3-speed/base` | `295ca209` |
