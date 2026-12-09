@@ -206,22 +206,22 @@ fn bodyU32(o: std.json.ObjectMap, key: []const u8, default: u32) u32 {
     };
 }
 
-/// Request peak for scheduler reserve: matches the staged/streamed preflight for `dit_streaming`, else load bill.
+/// Scheduler reserve. Legacy bodies reserve nothing (the step refuses a canvas that does not fit).
+/// `dit_streaming` reserves the streamed preflight, plus the fast recipe's broadcast cache.
 pub fn billRequest(dir: *const abi.PackDir, m: *const abi.Machine, body: abi.Str) callconv(.c) u64 {
-    const load = billLoad(dir, m);
-    if (body.len == 0) return load;
+    if (body.len == 0) return 0;
     var cfg_buf: [1 << 20]u8 = undefined;
     var why: abi.Verdict = .{};
-    const cfg_json = dir.readFile("config.json", &cfg_buf, &why) orelse return load;
+    const cfg_json = dir.readFile("config.json", &cfg_buf, &why) orelse return 0;
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const g = geometry(a, cfg_json) catch return load;
-    const parsed = std.json.parseFromSlice(std.json.Value, a, body.slice(), .{}) catch return load;
+    const g = geometry(a, cfg_json) catch return 0;
+    const parsed = std.json.parseFromSlice(std.json.Value, a, body.slice(), .{}) catch return 0;
     defer parsed.deinit();
-    if (parsed.value != .object) return load;
+    if (parsed.value != .object) return 0;
     const o = parsed.value.object;
-    if (!bodyFlag(o, "dit_streaming")) return load;
+    if (!bodyFlag(o, "dit_streaming")) return 0;
     const width = bodyU32(o, "width", 256);
     const height = bodyU32(o, "height", 256);
     const frames = bodyU32(o, "num_frames", 56);
@@ -292,8 +292,12 @@ test "billRequest: dit_streaming fast bills the broadcast cache above turbo" {
     const turbo = billRequest(&dir, &machine, abi.Str.of(
         \\{"dit_streaming":true,"turbo":true,"width":864,"height":480,"num_frames":56}
     ));
+    const plain = billRequest(&dir, &machine, abi.Str.of(
+        \\{"width":864,"height":480,"num_frames":56}
+    ));
     try std.testing.expect(fast > turbo);
     try std.testing.expect(fast > 0 and turbo > 0);
+    try std.testing.expectEqual(@as(u64, 0), plain);
 }
 
 test "billRequest: dit_streaming bills above load; resident kill switch alone does not" {
