@@ -1312,6 +1312,7 @@ const AttnW = struct {
     }
 
     fn loadStreamed(w: *const Weights, a: std.mem.Allocator, prefix: []const u8, cfg: Config, dt: mlx.mlx_dtype, s: S, st: []const dit_stream_mod.StreamTensor) !AttnW {
+        _ = prefix;
         const qw = dit_stream_mod.specFor(st, "attn.qkv_proj", "weight") orelse return error.DitStreamPlan;
         const qs = dit_stream_mod.specFor(st, "attn.qkv_proj", "scales") orelse return error.DitStreamPlan;
         const qb = dit_stream_mod.specFor(st, "attn.qkv_proj", "biases") orelse return error.DitStreamPlan;
@@ -1358,7 +1359,8 @@ const MlpW = struct {
         self.fc2.deinit();
     }
 
-    fn loadStreamed(_: *const Weights, a: std.mem.Allocator, _: []const u8, cfg: Config, dt: mlx.mlx_dtype, s: S, st: []const dit_stream_mod.StreamTensor) !MlpW {
+    fn loadStreamed(_: *const Weights, a: std.mem.Allocator, prefix: []const u8, cfg: Config, dt: mlx.mlx_dtype, s: S, st: []const dit_stream_mod.StreamTensor) !MlpW {
+        _ = prefix;
         const f1w = dit_stream_mod.specFor(st, "mlp.fc1", "weight") orelse return error.DitStreamPlan;
         const f1s = dit_stream_mod.specFor(st, "mlp.fc1", "scales") orelse return error.DitStreamPlan;
         const f1b = dit_stream_mod.specFor(st, "mlp.fc1", "biases") orelse return error.DitStreamPlan;
@@ -1580,11 +1582,15 @@ const BlockW = struct {
         defer a.free(mlp_p);
         const adaln_p = try std.fmt.allocPrint(a, "{s}.adaln_proj", .{pfx});
         defer a.free(adaln_p);
+        const stream: ?[]const dit_stream_mod.StreamTensor = if (stream_tensors) |st|
+            if (st.len > 0) st else null
+        else
+            null;
         var r: BlockW = .{
             .norm1 = try ownWeightAs(w, a, pfx, ".norm1.weight", dt, s),
             .norm2 = try ownWeightAs(w, a, pfx, ".norm2.weight", dt, s),
-            .attn = if (stream_tensors) |st| try AttnW.loadStreamed(w, a, attn_p, cfg, dt, s, st) else try AttnW.load(w, a, attn_p, cfg, dt, s),
-            .mlp = if (stream_tensors) |st| try MlpW.loadStreamed(w, a, mlp_p, cfg, dt, s, st) else try MlpW.load(w, a, mlp_p, cfg, dt, s),
+            .attn = if (stream) |st| try AttnW.loadStreamed(w, a, attn_p, cfg, dt, s, st) else try AttnW.load(w, a, attn_p, cfg, dt, s),
+            .mlp = if (stream) |st| try MlpW.loadStreamed(w, a, mlp_p, cfg, dt, s, st) else try MlpW.load(w, a, mlp_p, cfg, dt, s),
             .adaln = try AdalnW.load(w, a, adaln_p, cfg, 6, 3, dt, s),
         };
         errdefer r.deinit();
@@ -2495,7 +2501,10 @@ pub const Model = struct {
 
         m.blocks = try allocator.alloc(BlockW, cfg.num_layers);
         for (m.blocks, 0..) |*b, i| {
-            const bp: ?[]const dit_stream_mod.StreamTensor = if (stream_plan) |p| p.by_block[i].items else null;
+            const bp: ?[]const dit_stream_mod.StreamTensor = if (stream_plan) |p|
+                if (p.by_block[i].items.len > 0) p.by_block[i].items else null
+            else
+                null;
             b.* = try BlockW.load(w, allocator, @intCast(i), cfg, dt, s, bp);
             if (w8a8.w8a8State().enabled) w.dropBlock("blocks.{d}.", i);
         }
