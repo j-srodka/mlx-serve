@@ -158,6 +158,17 @@ pub fn residentEnabled() bool {
     return !std.mem.eql(u8, std.mem.span(raw), "0");
 }
 
+pub fn loadOnlyEnabled() bool {
+    const raw = env.get(.MLX_SERVE_H3_LOAD_ONLY) orelse return false;
+    return !std.mem.eql(u8, std.mem.span(raw), "0");
+}
+
+/// Scale staged DiT residency for a `layers` request (memory bill only).
+pub fn ditBillForLayers(dit: u64, active: u32, total: u32) u64 {
+    if (active >= total or total == 0) return dit;
+    return dit * @as(u64, active) / @as(u64, total);
+}
+
 /// Keep H3 resident only while it fits: what is free right now plus what the cache already holds must cover the
 /// whole set and a margin. All or nothing, because a half-resident set breaks the staged plan's disjoint-stage peak.
 /// `avail` excludes the cache's own bytes.
@@ -301,6 +312,12 @@ test "refuseStagedCanvasBill: over budget refuses only without skip; dit==0 or a
     try std.testing.expect(!refuseStagedCanvasBill(1, 8 * gb, 10 * gb, true));
     try std.testing.expect(!refuseStagedCanvasBill(0, 20 * gb, 10 * gb, false));
     try std.testing.expect(!refuseStagedCanvasBill(1, 20 * gb, 0, false));
+}
+
+test "ditBillForLayers scales DiT residency" {
+    const gb: u64 = 1024 * 1024 * 1024;
+    try std.testing.expectEqual(22 * gb, ditBillForLayers(25 * gb, 44, 50));
+    try std.testing.expectEqual(25 * gb, ditBillForLayers(25 * gb, 50, 50));
 }
 
 test "canvasBill: unified memory bills DiT + activations; CUDA bills the DiT to RAM, activations to the GPU" {

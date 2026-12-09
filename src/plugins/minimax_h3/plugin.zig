@@ -19,6 +19,7 @@ const h3 = @import("h3.zig");
 const upscaler = @import("upscaler.zig");
 const vsa = @import("vsa.zig");
 const h3_refmod = @import("../../h3_refmod.zig");
+const geometry = @import("geometry.zig");
 const model_mod = @import("../../sdk/weights/load.zig");
 const vae_mod = @import("vae.zig");
 const audio_mod = @import("audio.zig");
@@ -693,6 +694,11 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     } else
         stepsIn(&b, if (turbo) 4 else 30, 1, 100) orelse return bad("'steps' must be in [1,100]");
     const seed = b.uint("seed") orelse 0;
+    const layers: ?u32 = if (fieldSet(&b, "layers")) blk: {
+        const n = u32Field(&b, "layers", 0);
+        if (geometry.layersFieldRefusal(n, e.geometry.dit.num_layers)) |msg| return Verdict.named(.unsupported, msg);
+        break :blk n;
+    } else null;
     const requested_frames = u32Field(&b, "num_frames", 56);
     if (width % 32 != 0 or height % 32 != 0) return bad("width and height must be multiples of 32");
     if (turbo and steps < 4) return bad("turbo needs at least 4 steps (the distillation's own floor, and its default)");
@@ -860,7 +866,8 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     const plan = residentFor(e, dir, activations, mem);
     if (plan == null) {
         // A two-time DiT's AdaLN takes a 16-wide embedding: precompute frees next to nothing of it.
-        const dit = config.ditResidentBytes(config.ditFileBytes(dir, &e.machine), two_time == null) + (if (turbo) dir.fileBytes("turbo_lora.safetensors") else 0);
+        const dit_base = config.ditResidentBytes(config.ditFileBytes(dir, &e.machine), two_time == null) + (if (turbo) dir.fileBytes("turbo_lora.safetensors") else 0);
+        const dit = if (layers) |n| config.ditBillForLayers(dit_base, n, e.geometry.dit.num_layers) else dit_base;
         const bill = config.canvasBill(dit, activations, mem.host_avail, mem.gpu_limit, mem.gpu_active, mlx.cudaAvailable());
         const up_ws = if (has_latent_upscale) upscaler.workingSetBytes(0, height / h3.VAE_SPATIAL, width / h3.VAE_SPATIAL, shape.latent_t) else 0;
         const need = bill.need + up_ws;
@@ -1100,7 +1107,13 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
         .audio_only_steps_snap_from = audio_only_steps_snap_from,
         .keyframes = kfs.buf[0..kfs.n],
         .refs = refs.items,
+        .layers = layers,
     }, job.progressOf(progress), s) catch |err| return switch (err) {
+        error.H3LoadOnly => blk: {
+            gpa.free(e.result);
+            e.result = gpa.dupe(u8, "{\"load_only\":true}") catch return Verdict.refuse(.busy, "out of memory");
+            break :blk .ok;
+        },
         error.Cancelled => job.client_left,
         // The LoRA failures are the user's to fix, each with its own remedy.
         error.LoraNoMatch => bad("a LoRA has no modules matching MiniMax-H3's DiT — wrong architecture for this adapter?"),

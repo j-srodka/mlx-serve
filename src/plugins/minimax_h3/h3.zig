@@ -2346,8 +2346,9 @@ pub const AdalnTables = struct {
     blocks: [][6]mlx.mlx_array,
     final: [2]mlx.mlx_array,
 
-    pub fn deinit(self: *AdalnTables) void {
-        for (self.blocks) |*six| {
+    pub fn deinit(self: *AdalnTables, block_mask: ?[]const bool) void {
+        for (self.blocks, 0..) |*six, bi| {
+            if (block_mask) |m| if (!m[bi]) continue;
             for (six) |a2| _ = mlx.mlx_array_free(a2);
         }
         self.allocator.free(self.blocks);
@@ -2394,6 +2395,8 @@ pub const Model = struct {
     /// Whole-schedule AdaLN tables (see `precomputeAdaln`); null = per-step
     /// weight-based modulation, the load-time default until generate opts in.
     adaln_tables: ?AdalnTables,
+    /// Per-block forward mask from a `layers` request; null = all blocks active.
+    block_mask: ?[]const bool = null,
     video_out_w: mlx.mlx_array, // fp32 island
     video_out_b: mlx.mlx_array,
     audio_out_w: mlx.mlx_array,
@@ -2414,6 +2417,7 @@ pub const Model = struct {
         m.vsa = null;
         m.ane_eng = null;
         m.ane_rest = &.{};
+        m.block_mask = null;
 
         const f32t = mlx.mlx_dtype.float32;
         // These stay fp32 because the CHECKPOINT stores them fp32 — the patch
@@ -2484,10 +2488,14 @@ pub const Model = struct {
         };
         for (self.refiner) |*b| b.deinit();
         self.allocator.free(self.refiner);
-        for (self.blocks) |*b| b.deinit();
+        for (self.blocks, 0..) |*b, bi| {
+            if (self.block_mask) |m| if (!m[bi]) continue;
+            b.deinit();
+        }
         self.allocator.free(self.blocks);
         if (self.final_adaln) |*fa| fa.deinit();
-        if (self.adaln_tables) |*t| t.deinit();
+        if (self.adaln_tables) |*t| t.deinit(self.block_mask);
+        if (self.block_mask) |m| self.allocator.free(m);
         self.aneDeinit();
     }
 
@@ -2653,7 +2661,8 @@ pub const Model = struct {
             push.at(vec, &b.attn);
             push.ml(vec, &b.mlp);
         }
-        for (self.blocks) |*b| {
+        for (self.blocks, 0..) |*b, bi| {
+            if (self.block_mask) |m| if (!m[bi]) continue;
             push.arr(vec, b.norm1);
             push.arr(vec, b.norm2);
             push.at(vec, &b.attn);
@@ -2752,7 +2761,7 @@ pub const Model = struct {
     /// NOT bit-identical to per-step modulation: the AdaLN GEMM runs at
     /// M = n_ts instead of M = 2-3, and kernel selection differs by shape
     /// (the sanctioned qmv-vs-qmm class).
-    pub fn precomputeAdaln(self: *Model, ts: []const TimePair, s: S) !void {
+    pub fn precomputeAdaln(self: *Model, ts: []const TimePair, active_layers: ?u32, s: S) !void {
         std.debug.assert(self.adaln_tables == null);
         const a = self.allocator;
         const t_emb32 = try self.timeEmbed(ts, s);
@@ -2760,22 +2769,39 @@ pub const Model = struct {
         const t_emb = try astype(t_emb32, self.dtype, s);
         defer _ = mlx.mlx_array_free(t_emb);
 
-        var tables = try a.alloc([6]mlx.mlx_array, self.blocks.len);
-        errdefer a.free(tables);
-        var built: usize = 0;
-        errdefer for (tables[0..built]) |*six| {
-            for (six) |x| _ = mlx.mlx_array_free(x);
-        };
-        for (self.blocks) |*b| {
+        const nblk = self.blocks.len;
+        var scores = try a.alloc(f32, nblk);
+        defer a.free(scores);
+        var pending = try a.alloc(?[6]mlx.mlx_array, nblk);
+        defer a.free(pending);
+        @memset(pending, null);
+
+        for (self.blocks, 0..) |*b, bi| {
             var mods: [6]mlx.mlx_array = undefined;
             try b.adaln.?.forward(t_emb, self.cfg, true, &mods, s);
+            const g_attn = try meanAbs(mods[2], s);
+            const g_mlp = try meanAbs(mods[5], s);
+            scores[bi] = g_attn + g_mlp;
+            pending[bi] = mods;
+        }
+        if (active_layers) |n| {
+            if (self.block_mask) |old| a.free(old);
+            self.block_mask = try geometry.activeDitBlocks(a, n, @intCast(nblk), scores);
+        }
+        var tables = try a.alloc([6]mlx.mlx_array, nblk);
+        errdefer a.free(tables);
+        for (self.blocks, 0..) |*b, bi| {
+            if (self.block_mask) |mask| if (!mask[bi]) {
+                if (pending[bi]) |p| for (p) |m2| _ = mlx.mlx_array_free(m2);
+                b.deinit();
+                continue;
+            };
+            const mods = pending[bi].?;
             const vec = mlx.mlx_vector_array_new();
             defer _ = mlx.mlx_vector_array_free(vec);
             for (mods) |m2| _ = mlx.mlx_vector_array_append_value(vec, m2);
             try mlx.check(mlx.mlx_eval(vec));
-            tables[built] = mods;
-            built += 1;
-            // Free the weight NOW so only one block's AdaLN is ever resident.
+            tables[bi] = mods;
             b.adaln.?.deinit();
             b.adaln = null;
         }
@@ -3138,6 +3164,7 @@ pub const Model = struct {
         const fused: ?FusedMod = if (row_mod.ctx != null) .{ .row_mod = row_mod, .eps = eps_a } else null;
 
         for (self.blocks, 0..) |*b, bi| {
+            if (self.block_mask) |m| if (!m[bi]) continue;
             var mods: [6]mlx.mlx_array = undefined;
             var mods_owned = true;
             if (self.ablate == .adaln) {
@@ -4458,6 +4485,8 @@ pub const GenRequest = struct {
     /// weights per generation and keeps nothing resident between requests.
     lora_paths: []const []const u8 = &.{},
     lora_scales: []const f32 = &.{},
+    /// Active DiT blocks after gate-ranked drop (`geometry.activeDitBlocks`); null = all.
+    layers: ?u32 = null,
     /// Chained-window long clips: N back-to-back `frames`-frame windows, each
     /// conditioned on its predecessor's last decoded frame through the
     /// ordinary fl2va path. `frames` is the PER-WINDOW count; the clip
@@ -6218,8 +6247,11 @@ fn generateOne(
         if (req.resident == null) {
             const ts = try collectScheduleTs(allocator, &layout, sigmas, req.shift_video, req.shift_audio, .{ .max_t = max_t }, two_time, req.audio_only);
             defer allocator.free(ts);
-            try model.precomputeAdaln(ts, s);
-            log.info("[minimax-h3] adaln precomputed for {d} timesteps; 13B modulation weights released\n", .{ts.len});
+            try model.precomputeAdaln(ts, req.layers, s);
+            if (req.layers) |n|
+                log.info("[minimax-h3] adaln precomputed for {d} timesteps ({d}/{d} blocks active); modulation weights released\n", .{ ts.len, n, model.blocks.len })
+            else
+                log.info("[minimax-h3] adaln precomputed for {d} timesteps; 13B modulation weights released\n", .{ts.len});
         }
         try checkPddHeads(@intCast(mlx.getShape(model.video_out_w)[0]), @intCast(mlx.getShape(model.audio_out_w)[0]), model.cfg, if (req.pdd) |*p| p else null);
         if (req.vsa != null and !model.hasVsaGates()) return error.VsaContractWithoutGates;
@@ -6231,6 +6263,7 @@ fn generateOne(
         _ = mlx.mlx_get_active_memory(&active_bytes);
         const load_ms = phase_timer.lapMs();
         log.info("[minimax-h3] dit resident: {d:.2} GB mlx-active\n", .{@as(f64, @floatFromInt(active_bytes)) / (1024.0 * 1024.0 * 1024.0)});
+        if (config.loadOnlyEnabled()) return error.H3LoadOnly;
 
         const refined = try model.refineText(text_hidden, s);
         defer _ = mlx.mlx_array_free(refined);
