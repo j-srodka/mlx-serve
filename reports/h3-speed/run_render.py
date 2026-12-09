@@ -189,6 +189,7 @@ def parse_sse(path: Path) -> dict:
         except json.JSONDecodeError:
             pass
     complete = next((e for e in events if e.get("type") == "complete"), None)
+    err_evt = next((e for e in events if e.get("type") == "error"), None)
     progress = [e for e in events if e.get("type") == "progress"]
     decode_prog = [
         e
@@ -198,7 +199,13 @@ def parse_sse(path: Path) -> dict:
         and isinstance(e.get("total"), int)
         and e["total"] > 1
     ]
-    return {"events": events, "complete": complete, "progress": progress, "decode_progress": decode_prog}
+    return {
+        "events": events,
+        "complete": complete,
+        "error": err_evt,
+        "progress": progress,
+        "decode_progress": decode_prog,
+    }
 
 
 def save_rgb_mp4(complete: dict, out_mp4: Path) -> None:
@@ -368,6 +375,8 @@ def infer_failure(
         return curl_info.get("stderr_tail") or "unknown"
     if not sse_info.get("complete_frames") and logged >= expected_steps:
         return "missing_sse_complete (decode or client disconnect)"
+    if sse_info.get("sse_error"):
+        return f"sse_error: {sse_info['sse_error']}"
     return None
 
 
@@ -508,6 +517,9 @@ def main() -> None:
             "n_decode_progress": len(parsed["decode_progress"]),
             "complete_frames": (
                 parsed["complete"].get("frames") if parsed["complete"] else None
+            ),
+            "sse_error": (
+                parsed["error"].get("message") if parsed.get("error") else None
             ),
         }
         if parsed["complete"] and args.mp4_out:
