@@ -32,6 +32,7 @@ const h3 = @import("h3.zig");
 const geometry = @import("geometry.zig");
 pub const DecCfg = geometry.DecCfg;
 const preview = @import("../../sdk/media/preview.zig");
+const media_progress = @import("../../sdk/media/progress.zig");
 
 const Weights = model_mod.Weights;
 const S = mlx.mlx_stream;
@@ -923,9 +924,14 @@ pub fn decodeImage(dec: *const Decoder, z_norm: mlx.mlx_array, alloc: std.mem.Al
     return unitPixels(flat, &[_]c_int{ 1, 3, 1, 1 }, s);
 }
 
+pub const DecodeProgress = struct {
+    prog: media_progress.Progress,
+    io: std.Io,
+};
+
 /// Full decode: normalized latents [1,24,T,H,W] -> pixels [1,3,frames,H*16,W*16]
 /// in [-1, 1].
-pub fn decode(dec: *const Decoder, z_norm: mlx.mlx_array, alloc: std.mem.Allocator, s: S) !mlx.mlx_array {
+pub fn decode(dec: *const Decoder, z_norm: mlx.mlx_array, alloc: std.mem.Allocator, s: S, dp: ?DecodeProgress) !mlx.mlx_array {
     const latent_t: u32 = @intCast(mlx.getShape(z_norm)[2]);
     var z = try decoderInput(dec, z_norm, s);
     defer _ = mlx.mlx_array_free(z);
@@ -961,7 +967,9 @@ pub fn decode(dec: *const Decoder, z_norm: mlx.mlx_array, alloc: std.mem.Allocat
     };
 
     const z_len = plan.padded_len;
+    var chunks_done: u32 = 0;
     for (0..plan.num_chunks) |i| {
+        const chunk_t0 = if (dp) |d| std.Io.Timestamp.now(d.io, .awake) else null;
         const t_start = @as(u32, @intCast(i)) * TOKENS_CHUNK_SIZE;
         const t_end = @min(t_start + TOKENS_CHUNK_SIZE + TOKEN_OVERLAP, z_len);
         if (t_start >= t_end) continue;
@@ -1000,6 +1008,19 @@ pub fn decode(dec: *const Decoder, z_norm: mlx.mlx_array, alloc: std.mem.Allocat
                 try parts.append(alloc, o);
                 overlap = null;
             }
+        }
+        if (dp) |d| {
+            chunks_done += 1;
+            if (parts.items.len > 0) {
+                const last = parts.items[parts.len - 1];
+                try mlx.check(mlx.mlx_array_eval(last));
+            }
+            const ms: i64 = if (chunk_t0) |t0|
+                @intCast(t0.untilNow(d.io, .awake).nanoseconds) / 1_000_000
+            else
+                0;
+            log.info("[minimax-h3] decode chunk {d}/{d} ({d} ms)\n", .{ chunks_done, plan.num_chunks, ms });
+            d.prog.emit("Decoding video", chunks_done, plan.num_chunks);
         }
     }
     if (parts.items.len == 0) return error.EmptyDecode;
@@ -1055,6 +1076,33 @@ test "minimax h3 vae: temporal plan reproduces the frame count" {
         try testing.expectEqual(frame_count, plan.output_frames);
         try testing.expect(plan.num_chunks >= 1);
         try testing.expectEqual(latent_t + plan.pad_tokens, plan.padded_len);
+    }
+}
+
+test "minimax h3 vae: decode progress emits one event per temporal chunk" {
+    const plan = planTemporal(17);
+    try testing.expectEqual(@as(u32, 3), plan.num_chunks);
+    var events: [8]struct { step: u32, total: u32, stage: []const u8 } = undefined;
+    var n: usize = 0;
+    const Ctx = struct {
+        out: *[8]struct { step: u32, total: u32, stage: []const u8 },
+        n: *usize,
+        fn cb(ctx: *anyopaque, stage: []const u8, step: u32, total: u32) void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            s.out[s.n.*] = .{ .step = step, .total = total, .stage = stage };
+            s.n.* += 1;
+        }
+    };
+    var ctx = Ctx{ .out = &events, .n = &n };
+    const prog = media_progress.Progress{ .ctx = &ctx, .cb = Ctx.cb };
+    for (0..plan.num_chunks) |i| {
+        prog.emit("Decoding video", @intCast(i + 1), plan.num_chunks);
+    }
+    try testing.expectEqual(@as(usize, 3), n);
+    for (events[0..n], 0..) |ev, i| {
+        try testing.expectEqual(@as(u32, @intCast(i + 1)), ev.step);
+        try testing.expectEqual(@as(u32, 3), ev.total);
+        try testing.expectEqualStrings("Decoding video", ev.stage);
     }
 }
 
@@ -1187,7 +1235,7 @@ test "minimax h3 vae live: tiled decode seam energy stays at ambient level" {
     const z = mlx.mlx_array_new_data(buf.ptr, &zshape, 5, mlx.mlx_dtype.float32);
     defer _ = mlx.mlx_array_free(z);
 
-    const pixels = try decode(&dec, z, a, s);
+    const pixels = try decode(&dec, z, a, s, null);
     defer _ = mlx.mlx_array_free(pixels);
     const pf = try astype(pixels, mlx.mlx_dtype.float32, s);
     defer _ = mlx.mlx_array_free(pf);

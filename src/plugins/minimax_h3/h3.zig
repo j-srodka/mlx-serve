@@ -6591,13 +6591,13 @@ fn generateOne(
     const zlat = try unpatchifyVideoRows(decode_v, out_v_t, lat_h, lat_w, s);
     errdefer _ = mlx.mlx_array_free(zlat);
 
-    if (progress) |p| p.emit("Decoding video", req.steps, req.steps);
     _ = phase_timer.lapMs();
     var vw = try model_mod.loadWeightsSingleFile(allocator, paths.vae);
     defer vw.deinit();
     var dec = try vae_mod.Decoder.load(allocator, &vw, req.geometry.vae, dt, s);
     defer dec.deinit();
-    const pixels = try vae_mod.decode(&dec, zlat, allocator, s);
+    const decode_dp: ?vae_mod.DecodeProgress = if (progress) |p| .{ .prog = p, .io = io } else null;
+    const pixels = try vae_mod.decode(&dec, zlat, allocator, s, decode_dp);
     errdefer _ = mlx.mlx_array_free(pixels);
     try mlx.check(mlx.mlx_array_eval(pixels));
     _ = mlx.mlx_clear_cache();
