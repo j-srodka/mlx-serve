@@ -449,19 +449,15 @@ def main() -> None:
     swap_guard.start()
     try:
         if args.load_only:
-            deadline = time.time() + 900
-            while time.time() < deadline:
-                if proc.poll() is not None:
-                    break
-                if aborted_reason:
-                    break
+            if not wait_health(900):
+                raise SystemExit("server health timeout")
+            peak_rss = max(peak_rss, rss_mb(proc.pid))
+            if not aborted_reason:
+                curl_info = curl_sse(body, args.sse_out, min(args.timeout, 900))
+                wall = time.time() - t0
                 peak_rss = max(peak_rss, rss_mb(proc.pid))
-                if DIT_RESIDENT_RE.search(args.log_out.read_text(errors="replace")):
-                    time.sleep(2)
-                    peak_rss = max(peak_rss, rss_mb(proc.pid))
-                    break
-                time.sleep(2)
-            wall = time.time() - t0
+            else:
+                wall = time.time() - t0
         else:
             if not wait_health(900):
                 raise SystemExit("server health timeout")
