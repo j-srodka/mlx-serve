@@ -91,7 +91,7 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
             return null;
         }
     }.named;
-    const geometry = config.geometry(gpa, cfg) catch |err| return fail(out, err);
+    const geo = config.geometry(gpa, cfg) catch |err| return fail(out, err);
     const pdd = h3.Pdd.fromConfig(gpa, cfg) catch |err| return fail(out, err);
     const contract = vsa.Contract.fromConfig(gpa, cfg) catch |err| return fail(out, err);
     const e = gpa.create(Engine) catch return fail(out, error.OutOfMemory);
@@ -104,7 +104,7 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
         .stream = if (owns) mlx.mlx_default_gpu_stream_new() else .{ .ctx = ctx.stream.ctx },
         .owns_stream = owns,
         .machine = if (ctx.machine) |m| m.* else .{},
-        .geometry = geometry,
+        .geometry = geo,
         .supports_refs = config.declaresTask(gpa, cfg, "ref2va"),
         .supports_fl2va = config.declaresTask(gpa, cfg, "fl2va"),
         .supports_t2va = config.declaresTask(gpa, cfg, "t2va"),

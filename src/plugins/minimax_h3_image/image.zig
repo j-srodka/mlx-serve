@@ -146,7 +146,7 @@ pub fn generate(a: std.mem.Allocator, io: std.Io, paths: Paths, g: *const config
         try h3.checkPddHeads(@intCast(mlx.getShape(model.video_out_w)[0]), 0, model.cfg, &pdd);
         const ts = try h3.collectScheduleTs(a, &layout, sigmas[0 .. steps + 1], 1.0, 1.0, clock_cfg, false, false);
         defer a.free(ts);
-        try model.precomputeAdaln(ts, s);
+        try model.precomputeAdaln(ts, null, s);
         try model.evalWeights();
         const refined = try model.refineText(enc.hidden, s);
         defer _ = mlx.mlx_array_free(refined);

@@ -2792,7 +2792,9 @@ pub const Model = struct {
         errdefer a.free(tables);
         for (self.blocks, 0..) |*b, bi| {
             if (self.block_mask) |mask| if (!mask[bi]) {
-                if (pending[bi]) |p| for (p) |m2| _ = mlx.mlx_array_free(m2);
+                if (pending[bi]) |p| {
+                    for (p) |m2| _ = mlx.mlx_array_free(m2);
+                }
                 b.deinit();
                 continue;
             };
@@ -6263,7 +6265,7 @@ fn generateOne(
         _ = mlx.mlx_get_active_memory(&active_bytes);
         const load_ms = phase_timer.lapMs();
         log.info("[minimax-h3] dit resident: {d:.2} GB mlx-active\n", .{@as(f64, @floatFromInt(active_bytes)) / (1024.0 * 1024.0 * 1024.0)});
-        if (config.loadOnlyEnabled()) return error.H3LoadOnly;
+        if (@import("config.zig").loadOnlyEnabled()) return error.H3LoadOnly;
 
         const refined = try model.refineText(text_hidden, s);
         defer _ = mlx.mlx_array_free(refined);

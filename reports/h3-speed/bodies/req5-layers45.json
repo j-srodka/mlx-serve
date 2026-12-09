@@ -1,0 +1,14 @@
+{
+  "prompt": "A red fox walks through fresh snow in a pine forest. Medium tracking shot, natural winter light, realistic fur, soft footsteps and wind.",
+  "width": 864,
+  "height": 480,
+  "num_frames": 56,
+  "steps": 6,
+  "seed": 7,
+  "fast": false,
+  "stream": true,
+  "dit_streaming": false,
+  "layers": 45,
+  "lora_paths": ["/Users/jsrodka/Models/minimax_h3_turbo_v4_step600_ema.safetensors"],
+  "lora_scales": [1]
+}

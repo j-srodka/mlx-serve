@@ -212,6 +212,8 @@ pub const DecCfg = struct {
 
 pub const LAYERS_MIN: u32 = 35;
 
+const DitGateScore = struct { idx: u32, score: f32 };
+
 /// Gate-ranked layer mask: blocks 0, 1, and `num_layers - 1` stay; the lowest scores among the rest are dropped until `n` active.
 pub fn activeDitBlocks(a: std.mem.Allocator, n: u32, num_layers: u32, scores: []const f32) ![]bool {
     if (n < LAYERS_MIN or n > num_layers or scores.len < num_layers) return error.LayersOutOfRange;
@@ -225,15 +227,15 @@ pub fn activeDitBlocks(a: std.mem.Allocator, n: u32, num_layers: u32, scores: []
     out[0] = true;
     out[1] = true;
     out[last] = true;
-    var drop_candidates: [128]struct { idx: u32, score: f32 } = undefined;
+    var drop_candidates: [128]DitGateScore = undefined;
     var nd: usize = 0;
     for (2..last) |i| {
         drop_candidates[nd] = .{ .idx = @intCast(i), .score = scores[i] };
         nd += 1;
     }
-    std.sort.pdq(struct { idx: u32, score: f32 }, drop_candidates[0..nd], {}, struct {
-        fn lt(_: void, a: struct { idx: u32, score: f32 }, b: struct { idx: u32, score: f32 }) bool {
-            return a.score < b.score or (a.score == b.score and a.idx < b.idx);
+    std.sort.pdq(DitGateScore, drop_candidates[0..nd], {}, struct {
+        fn lt(_: void, lhs: DitGateScore, rhs: DitGateScore) bool {
+            return lhs.score < rhs.score or (lhs.score == rhs.score and lhs.idx < rhs.idx);
         }
     }.lt);
     var keep_extra: u32 = n - 3;
@@ -259,7 +261,9 @@ test "activeDitBlocks keeps endpoints and drops lowest gates" {
     defer testing.allocator.free(mask);
     try testing.expect(mask[0] and mask[1] and mask[49]);
     var n: u32 = 0;
-    for (mask) |on| if (on) n += 1;
+    for (mask) |on| {
+        if (on) n += 1;
+    }
     try testing.expectEqual(@as(u32, 45), n);
     try testing.expect(!mask[2]); // lowest interior scores drop first
 }
