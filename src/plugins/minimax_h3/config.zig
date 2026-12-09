@@ -240,7 +240,60 @@ pub fn billRequest(dir: *const abi.PackDir, m: *const abi.Machine, body: abi.Str
     const act = activationBytes(rows, bcast_row);
     const bcast_cache = rows * bcast_row;
     const slot_est = if (dit_file > 0) 6 * (dit_file / 50) else 0;
-    return @max(stream_load, stream_load + act + bcast_cache + slot_est);
+    return stream_load + act + bcast_cache + slot_est;
+}
+
+test "billRequest: dit_streaming fast bills the broadcast cache above turbo" {
+    const Cfg = struct {
+        fn exists(_: ?*anyopaque, rel: abi.Str) callconv(.c) bool {
+            const n = rel.slice();
+            return std.mem.eql(u8, n, "config.json") or std.mem.endsWith(u8, n, ".safetensors");
+        }
+        fn read(_: ?*anyopaque, rel: abi.Str, buf: [*]u8, cap: usize, len: *usize) callconv(.c) abi.Verdict {
+            if (!std.mem.eql(u8, rel.slice(), "config.json")) return abi.Verdict.refuse(.failed, "missing");
+            const src = "{}";
+            if (src.len > cap) return abi.Verdict.refuse(.too_large, "config");
+            @memcpy(buf[0..src.len], src);
+            len.* = src.len;
+            return .ok;
+        }
+        fn header(_: ?*anyopaque, _: abi.Str, _: [*]u8, _: usize, _: *usize) callconv(.c) abi.Verdict {
+            return abi.Verdict.refuse(.failed, "no header");
+        }
+        fn list(_: ?*anyopaque, rel: abi.Str, buf: [*]u8, cap: usize, len: *usize) callconv(.c) abi.Verdict {
+            if (rel.slice().len != 0) return abi.Verdict.refuse(.failed, "no folder");
+            const names = "transformer.safetensors\x00text_encoder.safetensors\x00video_vae.safetensors\x00audio_vae.safetensors\x00";
+            if (names.len > cap) return abi.Verdict.refuse(.too_large, "list");
+            @memcpy(buf[0..names.len], names);
+            len.* = names.len;
+            return .ok;
+        }
+        fn fileBytes(_: ?*anyopaque, rel: abi.Str) callconv(.c) u64 {
+            const n = rel.slice();
+            if (std.mem.eql(u8, n, "transformer.safetensors")) return 30 << 30;
+            if (std.mem.eql(u8, n, "text_encoder.safetensors")) return 20 << 30;
+            if (std.mem.eql(u8, n, "video_vae.safetensors")) return 4 << 30;
+            if (std.mem.eql(u8, n, "audio_vae.safetensors")) return 1 << 30;
+            return 0;
+        }
+    };
+    const dir: abi.PackDir = .{
+        .ctx = null,
+        .exists = Cfg.exists,
+        .read = Cfg.read,
+        .safetensors_header = Cfg.header,
+        .list = Cfg.list,
+        .file_bytes = Cfg.fileBytes,
+    };
+    const machine: abi.Machine = .{};
+    const fast = billRequest(&dir, &machine, abi.Str.of(
+        \\{"dit_streaming":true,"fast":true,"width":864,"height":480,"num_frames":56}
+    ));
+    const turbo = billRequest(&dir, &machine, abi.Str.of(
+        \\{"dit_streaming":true,"turbo":true,"width":864,"height":480,"num_frames":56}
+    ));
+    try std.testing.expect(fast > turbo);
+    try std.testing.expect(fast > 0 and turbo > 0);
 }
 
 test "billRequest: dit_streaming bills above load; resident kill switch alone does not" {

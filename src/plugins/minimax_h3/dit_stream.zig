@@ -109,20 +109,21 @@ pub fn scanHeader(a: std.mem.Allocator, abs_path: []const u8) !Index {
     defer a.free(hbuf);
     if (std.c.pread(fd.fd, hbuf.ptr, hbuf.len, 8) != @as(isize, @intCast(hlen))) return error.DitStreamTruncated;
 
-    var arena = std.heap.ArenaAllocator.init(a);
-    errdefer arena.deinit();
-    const ar = arena.allocator();
+    // The map and its keys live in `idx.arena`. Allocating on a local arena and
+    // then copying it leaves `idx` with a snapshot that does not own those bytes.
+    var idx: Index = .{ .arena = std.heap.ArenaAllocator.init(a), .tensors = .empty };
+    errdefer idx.deinit();
+    const ar = idx.arena.allocator();
     const hdr = std.json.parseFromSliceLeaky(std.json.Value, ar, hbuf, .{}) catch return error.DitStreamHeader;
     if (hdr != .object) return error.DitStreamHeader;
 
-    var idx: Index = .{ .arena = arena, .tensors = .empty };
     const base: u64 = 8 + hlen;
     var it = hdr.object.iterator();
     while (it.next()) |kv| {
         if (std.mem.eql(u8, kv.key_ptr.*, "__metadata__")) continue;
         const v = kv.value_ptr.*;
         if (v != .object) return error.DitStreamHeader;
-        const spec = metaToSpec(ar, v, base, fd.size) catch return error.DitStreamHeader;
+        const spec = try metaToSpec(ar, v, base, fd.size);
         const gop = try idx.tensors.getOrPut(ar, kv.key_ptr.*);
         gop.key_ptr.* = try ar.dupe(u8, kv.key_ptr.*);
         gop.value_ptr.* = spec;
@@ -751,7 +752,7 @@ test "dit stream: scanHeader indexes TE and non-block tensors" {
     const hdr =
         \\{"model.layers.2.w":{"dtype":"BF16","shape":[4,4],"data_offsets":[0,32]},"model.embed.weight":{"dtype":"BF16","shape":[2,2],"data_offsets":[32,48]},"blocks.0.attn.qkv_proj.weight":{"dtype":"U32","shape":[8,4],"data_offsets":[48,176]},"video_patch_proj.weight":{"dtype":"F32","shape":[2,2],"data_offsets":[176,192]}}
     ;
-    const path = try writeMiniSafetensors(&tmp, hdr, 16);
+    const path = try writeMiniSafetensors(&tmp, hdr, 192);
     defer a.free(path);
     var idx = try scanHeader(a, path);
     defer idx.deinit();
@@ -774,10 +775,9 @@ test "dit stream: acquire fails after a truncated read" {
     defer a.free(path);
     const s = mlx.mlx_stream_new();
     _ = mlx.mlx_stream_free(s);
-    var streamer = try BlockStreamer.init(a, path, 1, .{ .workers = 1, .prefetch = 0, .pipeline = false }, s);
-    defer streamer.deinit();
-    const err = streamer.acquire(0);
-    try testing.expectError(error.DitStreamRead, err);
+    // The span is past EOF, so the scan refuses it before a slot is uploaded.
+    const err = BlockStreamer.init(a, path, 1, .{ .workers = 1, .prefetch = 0, .pipeline = false }, s);
+    try testing.expectError(error.DitStreamTruncated, err);
 }
 
 test "dit stream: placeholderLinear holds metadata only" {

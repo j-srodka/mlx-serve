@@ -145,7 +145,8 @@ pub fn admit(
 }
 
 pub fn formatJson(a: std.mem.Allocator, r: Report) ![]u8 {
-    return std.fmt.allocPrint(a, "\"type\":\"admission\",\"verdict\":\"{s}\",\"dit_total\":{d:.3},\"block_stream\":{d:.3},\"non_block\":{d:.3},\"passes\":{{\"encode\":0,\"denoise\":0,\"decode\":0}},\"peak_pass\":\"{s}\",\"peak_gib\":{d:.2},\"free_now_gib\":{d:.2},\"mac_can_give_gib\":{d:.2},\"message\":\"{s}\"", .{
+    // Members spliced into `{"type":"complete", …}`. A second `"type"` is a duplicate key.
+    return std.fmt.allocPrint(a, "\"admission\":{{\"verdict\":\"{s}\",\"dit_total\":{d:.3},\"block_stream\":{d:.3},\"non_block\":{d:.3},\"passes\":{{\"encode\":0,\"denoise\":0,\"decode\":0}},\"peak_pass\":\"{s}\",\"peak_gib\":{d:.2},\"free_now_gib\":{d:.2},\"mac_can_give_gib\":{d:.2},\"message\":\"{s}\"}}", .{
         @tagName(r.verdict),
         r.dit_total_gib,
         r.block_stream_gib,
