@@ -344,6 +344,7 @@ pub const BlockStreamer = struct {
         slot.read_done.wait();
         const waited: u64 = sw.read();
         self.wait_ns += waited;
+        try self.uploadSlot(block, slot);
         self.bytes_read += self.slotBytesFor(block);
         slot.in_use = true;
         self.queuePrefetch(block);
@@ -453,6 +454,15 @@ pub const BlockStreamer = struct {
                 if (n <= 0) return error.DitStreamRead;
                 done += @intCast(n);
             }
+        }
+    }
+
+    /// MLX upload runs on the inference thread (acquire), not on preadv workers.
+    fn uploadSlot(self: *BlockStreamer, block: u32, slot: *SlotArrays) !void {
+        for (self.plan.by_block[block].items) |t| {
+            const k = try tensorKey(self.allocator, t.part_path, t.param);
+            defer self.allocator.free(k);
+            const stage = slot.staging.get(k) orelse return error.DitStreamStaging;
             const arrp = slot.arrays.getPtr(k) orelse return error.DitStreamStaging;
             try uploadBytes(arrp, stage, t.spec, self.allocator);
         }
