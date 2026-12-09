@@ -209,3 +209,65 @@ pub const DecCfg = struct {
         return self.out_channels * self.patch_size_t * self.patch_size * self.patch_size;
     }
 };
+
+pub const LAYERS_MIN: u32 = 35;
+
+/// Gate-ranked layer mask: blocks 0, 1, and `num_layers - 1` stay; the lowest scores among the rest are dropped until `n` active.
+pub fn activeDitBlocks(a: std.mem.Allocator, n: u32, num_layers: u32, scores: []const f32) ![]bool {
+    if (n < LAYERS_MIN or n > num_layers or scores.len < num_layers) return error.LayersOutOfRange;
+    const out = try a.alloc(bool, num_layers);
+    if (n == num_layers) {
+        for (out) |*v| v.* = true;
+        return out;
+    }
+    @memset(out, false);
+    const last = num_layers - 1;
+    out[0] = true;
+    out[1] = true;
+    out[last] = true;
+    var drop_candidates: [128]struct { idx: u32, score: f32 } = undefined;
+    var nd: usize = 0;
+    for (2..last) |i| {
+        drop_candidates[nd] = .{ .idx = @intCast(i), .score = scores[i] };
+        nd += 1;
+    }
+    std.sort.pdq(struct { idx: u32, score: f32 }, drop_candidates[0..nd], {}, struct {
+        fn lt(_: void, a: struct { idx: u32, score: f32 }, b: struct { idx: u32, score: f32 }) bool {
+            return a.score < b.score or (a.score == b.score and a.idx < b.idx);
+        }
+    }.lt);
+    var keep_extra: u32 = n - 3;
+    for (drop_candidates[0..nd]) |c| {
+        if (keep_extra == 0) break;
+        out[c.idx] = true;
+        keep_extra -= 1;
+    }
+    return out;
+}
+
+pub fn layersFieldRefusal(n: u32, num_layers: u32) ?[]const u8 {
+    if (n >= LAYERS_MIN and n <= num_layers) return null;
+    return "'layers' must be between 35 and the pack layer count";
+}
+
+const testing = std.testing;
+
+test "activeDitBlocks keeps endpoints and drops lowest gates" {
+    var scores: [50]f32 = undefined;
+    for (&scores, 0..) |*s, i| s.* = @floatFromInt(i);
+    const mask = try activeDitBlocks(testing.allocator, 45, 50, &scores);
+    defer testing.allocator.free(mask);
+    try testing.expect(mask[0] and mask[1] and mask[49]);
+    var n: u32 = 0;
+    for (mask) |on| if (on) n += 1;
+    try testing.expectEqual(@as(u32, 45), n);
+    try testing.expect(!mask[2]); // lowest interior scores drop first
+}
+
+test "activeDitBlocks n equals num_layers is all true" {
+    var scores: [50]f32 = undefined;
+    @memset(&scores, 1);
+    const mask = try activeDitBlocks(testing.allocator, 50, 50, &scores);
+    defer testing.allocator.free(mask);
+    for (mask) |on| try testing.expect(on);
+}
