@@ -209,3 +209,13 @@ pub const DecCfg = struct {
         return self.out_channels * self.patch_size_t * self.patch_size * self.patch_size;
     }
 };
+
+const testing = std.testing;
+
+test "temporalShape: 240 source frames align to 243" {
+    try testing.expectEqual(@as(u32, 243), temporalShape(240).frame_count);
+}
+
+test "temporalShape: 56 frames ladder" {
+    try testing.expectEqual(@as(u32, 56), temporalShape(56).frame_count);
+}

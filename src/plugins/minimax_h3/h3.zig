@@ -4383,9 +4383,9 @@ fn fuseRows(bank: mlx.mlx_array, wv: mlx.mlx_array, g: c_int, lo: c_int, n: c_in
 }
 
 /// A first/last-frame conditioning image for fl2va. `pixels` is
-/// [1, 3, 1, H, W] in [-1, 1] at the TARGET canvas (the caller resizes:
-/// stretch for `.first` — the geometry anchor — and center-cover for `.last`,
-/// per the reference node). Caller owns the array.
+/// [1, 3, 1, H, W] in [-1, 1] at the TARGET canvas. The caller cover-crops
+/// both anchors via `frame_in.pm1` (same geometry as the last frame).
+/// Caller owns the array.
 pub const Keyframe = struct {
     anchor: KeyframeAnchor,
     pixels: mlx.mlx_array,
@@ -8240,6 +8240,8 @@ test "minimax h3: the reference set has a TOTAL cap, not just per-type ones" {
 
     try testing.expectEqual(@as(usize, 12), MAX_REF_TOTAL);
     try testing.expect(MAX_REF_TOTAL < MAX_REF_IMAGES + MAX_REF_VIDEOS + MAX_REF_AUDIOS);
+    // We do not enforce h3c's per-clip audio duration caps; only file counts and total caps above.
+    try testing.expectEqual(@as(usize, 3), MAX_REF_AUDIOS);
 
     // 9 + 3 + 3 = 15: every per-type cap holds, the set does not.
     const over_i = rep(9, img);

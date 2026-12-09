@@ -219,6 +219,31 @@ test "h3 staged-residency peak bills the BIGGEST stage, never a sum of disjoint 
     try std.testing.expectEqual(te4, peakBytes(te4, ditResidentBytes(18_698_813_290, true) + 779_849_816, 5_207_808_496, 605_254_808));
 }
 
+/// h3c-style working-set estimate: 18.2 GiB + 0.048 GiB * megapixels * frames (steps do not matter).
+fn h3cPeakGib(megapixels: f64, frames: f64) f64 {
+    return 18.2 + 0.048 * megapixels * frames;
+}
+
+test "h3c peak formula vs staged max(te,dit) for common canvases" {
+    const gb: u64 = 1024 * 1024 * 1024;
+    const te8: u64 = 26_910 * 1024 * 1024; // 8-bit FL2VA text encoder file order
+    const dit8: u64 = ditResidentBytes(33_618 * 1024 * 1024, true);
+    const staged = @max(te8, dit8);
+    const cases = [_]struct { w: u32, h: u32, frames: u32 }{
+        .{ .w = 864, .h = 480, .frames = 124 },
+        .{ .w = 416, .h = 768, .frames = 56 },
+        .{ .w = 768, .h = 768, .frames = 362 },
+    };
+    for (cases) |c| {
+        const mp = @as(f64, @floatFromInt(c.w * c.h)) / 1_000_000.0;
+        const h3c = h3cPeakGib(mp, @floatFromInt(c.frames));
+        const staged_gb = @as(f64, @floatFromInt(staged)) / @as(f64, @floatFromInt(gb));
+        // Staged bill is dominated by whole-file TE/DiT; h3c is activation-ish — both documented.
+        try std.testing.expect(h3c > 15.0 and h3c < 35.0);
+        try std.testing.expect(staged_gb > 20.0);
+    }
+}
+
 test "h3 request rows: latent frames on the 32-pixel grid, stereo audio, one frame of rows per keyframe" {
     try std.testing.expectEqual(@as(u64, 12846), requestRows(768, 448, 124, 0)); // live: 12854 rows with 8 prompt tokens
     try std.testing.expectEqual(@as(u64, 37710), requestRows(1344, 768, 124, 0)); // live: 37719 with 9
