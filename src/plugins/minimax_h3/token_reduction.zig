@@ -1,6 +1,20 @@
-//! Opt-in horizontal token pairing after block 3 (h3c contract). Refusals and host-round-trip helpers; forward seam is `runBlocks` in h3.zig.
+//! Opt-in horizontal token pairing after block 3 (h3c contract). Refusals and
+//! host-round-trip helpers; enter/leave hooks from `runBlocks` in h3.zig.
+//! Contract ported from janishar/helmstudio `src/h3_dit.c` (Apache-2.0).
 
 const std = @import("std");
+
+pub const State = struct {
+    paired: bool = false,
+
+    pub fn enterAfterBlock3(self: *State) void {
+        self.paired = true;
+    }
+
+    pub fn leaveBeforeRestore(self: *State) void {
+        self.paired = false;
+    }
+};
 
 pub fn tokenReductionRefusal(width: u32, height: u32, layers: ?u32, fast: bool) ?[]const u8 {
     const tw = width / 32;

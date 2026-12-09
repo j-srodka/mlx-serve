@@ -159,6 +159,16 @@ app/Sources/MLXServe/Services/MossLayout.swift ports its
 scripts/compile_prompt.py.
 
 --------------------------------------------------------------------------------
+helmstudio (h3c)
+https://github.com/janishar/helmstudio
+Copyright helmstudio contributors
+Licensed under the Apache License, Version 2.0.
+
+src/plugins/minimax_h3/token_reduction.zig ports the opt-in horizontal token-pairing
+schedule from helmstudio's `src/h3_dit.c` (enter after block 3, restore before block
+40 or 30).
+
+--------------------------------------------------------------------------------
 laya-mlx
 https://github.com/mizorewww/laya-mlx
 Copyright laya-mlx contributors

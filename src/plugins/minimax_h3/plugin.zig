@@ -19,6 +19,7 @@ const h3 = @import("h3.zig");
 const upscaler = @import("upscaler.zig");
 const vsa = @import("vsa.zig");
 const h3_refmod = @import("../../h3_refmod.zig");
+const tr_mod = @import("token_reduction.zig");
 const model_mod = @import("../../sdk/weights/load.zig");
 const vae_mod = @import("vae.zig");
 const audio_mod = @import("audio.zig");
@@ -693,6 +694,13 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     } else
         stepsIn(&b, if (turbo) 4 else 30, 1, 100) orelse return bad("'steps' must be in [1,100]");
     const seed = b.uint("seed") orelse 0;
+    const layers: ?u32 = if (fieldSet(&b, "layers")) u32Field(&b, "layers", 0) else null;
+    const token_reduction = b.flag("token_reduction");
+    const distilled_for_speed = turbo or pdd_steps != null or two_time != null or audio_only;
+    const fast_for_tr: ?bool = if (b.get("fast")) |v| (if (v == .bool) v.bool else null) else null;
+    const speed_for_tr = h3.resolveSpeed(fast_for_tr, distilled_for_speed);
+    if (tr_mod.tokenReductionRefusal(width, height, layers, speed_for_tr.bcast_k > 0 or speed_for_tr.step_cache > 0)) |msg|
+        return Verdict.named(.unsupported, msg);
     const requested_frames = u32Field(&b, "num_frames", 56);
     if (width % 32 != 0 or height % 32 != 0) return bad("width and height must be multiples of 32");
     if (turbo and steps < 4) return bad("turbo needs at least 4 steps (the distillation's own floor, and its default)");
@@ -1100,6 +1108,8 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
         .audio_only_steps_snap_from = audio_only_steps_snap_from,
         .keyframes = kfs.buf[0..kfs.n],
         .refs = refs.items,
+        .token_reduction = token_reduction,
+        .layers = layers,
     }, job.progressOf(progress), s) catch |err| return switch (err) {
         error.Cancelled => job.client_left,
         // The LoRA failures are the user's to fix, each with its own remedy.

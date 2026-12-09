@@ -53,6 +53,7 @@ const rope_blk = @import("../../sdk/blocks/dit/rope.zig");
 const timestep_blk = @import("../../sdk/blocks/dit/timestep.zig");
 pub const geometry = @import("geometry.zig");
 pub const alignFrameCount = geometry.alignFrameCount;
+const tr_mod = @import("token_reduction.zig");
 
 pub fn snapEncodeFrames(n: u32) ?u32 {
     if (n < 5) return null;
@@ -2403,6 +2404,8 @@ pub const Model = struct {
     /// count is known and torn down with the model.
     ane_eng: ?*ane.AnePrefill = null,
     ane_rest: []AneRestMlp = &.{},
+    /// Set for one denoise forward when `token_reduction` is on.
+    tr_denoise: ?struct { step: u32, steps: u32 } = null,
 
     pub fn load(allocator: std.mem.Allocator, w: *Weights, cfg: Config, dt: mlx.mlx_dtype, s: S) !Model {
         var m: Model = undefined;
@@ -3137,7 +3140,11 @@ pub const Model = struct {
         defer _ = mlx.mlx_array_free(eps_a);
         const fused: ?FusedMod = if (row_mod.ctx != null) .{ .row_mod = row_mod, .eps = eps_a } else null;
 
+        var tr_state: tr_mod.State = .{};
+        const restore_bi = if (self.tr_denoise) |td| tr_mod.restoreBlockIndex(td.step, td.steps) else 0;
+
         for (self.blocks, 0..) |*b, bi| {
+            if (self.tr_denoise != null and tr_state.paired and bi == restore_bi) tr_state.leaveBeforeRestore();
             var mods: [6]mlx.mlx_array = undefined;
             var mods_owned = true;
             if (self.ablate == .adaln) {
@@ -3187,6 +3194,7 @@ pub const Model = struct {
             const mo = if (self.ablate == .mlp) try contig(m2, s) else try self.mlpMaybeAne(&b.mlp, m2, bi, s);
             defer _ = mlx.mlx_array_free(mo);
             pend = PendingGate.init(mo, mods[5]);
+            if (self.tr_denoise != null and bi == 3) tr_state.enterAfterBlock3();
         }
         try applyPending(h, &pend, runs, a, s);
     }
@@ -4458,6 +4466,10 @@ pub const GenRequest = struct {
     /// weights per generation and keeps nothing resident between requests.
     lora_paths: []const []const u8 = &.{},
     lora_scales: []const f32 = &.{},
+    /// Horizontal token pairing after block 3 (helmstudio / h3c contract).
+    token_reduction: bool = false,
+    /// Active DiT blocks (`geometry.activeDitBlocks`); null = all (layers branch).
+    layers: ?u32 = null,
     /// Chained-window long clips: N back-to-back `frames`-frame windows, each
     /// conditioned on its predecessor's last decoded frame through the
     /// ordinary fl2va path. `frames` is the PER-WINDOW count; the clip
@@ -6452,7 +6464,9 @@ fn generateOne(
             var fused: ?Model.Heads = if (req.pdd) |*p| try model.pddHeads(p, @intCast(i), req.shift_video, req.shift_audio, s) else null;
             defer if (fused) |*f| f.deinit();
             // The shift maps read the unit clock; max_t scales the noise levels.
+            model.tr_denoise = if (req.token_reduction) .{ .step = @intCast(i), .steps = n_steps } else null;
             var out = try model.forward(&layout, &plan, refined, video_in, audio_in, rope, fused orelse model.ownHeads(), timeShiftSlope(unit_v, req.shift_video, req.shift_audio), if (attn_bcast) |*ab| ab else null, refresh, s);
+            model.tr_denoise = null;
             defer out.deinit();
 
             // Per-step JPEG from predicted clean x0 = x - σ·v, using the
