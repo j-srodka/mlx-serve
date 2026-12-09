@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const dit_stream = @import("dit_stream.zig");
-const config = @import("config.zig");
+const te_stream = @import("te_stream.zig");
 
 const gib = 1024 * 1024 * 1024;
 
@@ -40,7 +40,7 @@ pub fn admit(
     var plan = try dit_stream.planStreamed(a, &dit_h, num_layers, .{ .pipeline = true });
     defer plan.deinit(a);
 
-    const te_layer_bytes = maxTeLayerBytes(te_header);
+    const te_layer_bytes = te_stream.maxLayerBytes(te_header);
     const encode_gib = (@as(f64, @floatFromInt(te_layer_bytes)) + 0.30 * gib) / gib * 1.10;
     const slot_bytes = 3 * plan.block_stream_bytes;
     const denoise_weights = plan.non_block_bytes + slot_bytes + lora_bytes;
@@ -101,41 +101,21 @@ pub fn formatJson(a: std.mem.Allocator, r: Report) ![]u8 {
     });
 }
 
-fn maxTeLayerBytes(idx: *const dit_stream.Index) u64 {
-    var max_layer: u64 = 0;
-    var cur: u64 = 0;
-    var cur_layer: ?u32 = null;
-    var it = idx.tensors.iterator();
-    while (it.next()) |e| {
-        const key = e.key_ptr.*;
-        if (!std.mem.startsWith(u8, key, "model.layers.")) continue;
-        const rest = key["model.layers.".len..];
-        const dot = std.mem.indexOf(u8, rest, ".") orelse continue;
-        const layer = std.fmt.parseInt(u32, rest[0..dot], 10) catch continue;
-        if (cur_layer != layer) {
-            max_layer = @max(max_layer, cur);
-            cur = 0;
-            cur_layer = layer;
-        }
-        cur += e.value_ptr.nbytes;
-    }
-    return @max(max_layer, cur);
-}
-
-test "admission: tiny header peaks on encode or denoise" {
+test "admission: formatJson includes verdict and peak_pass" {
     const a = std.testing.allocator;
-    var te: dit_stream.Index = .{ .arena = std.heap.ArenaAllocator.init(a), .tensors = .empty };
-    defer te.deinit();
-    const ar = te.arena.allocator();
-    try te.tensors.put(ar, "model.layers.0.self_attn.q_proj.weight", .{ .shape = .{ 4, 4 }, .dtype = .bf16, .offset = 0, .nbytes = 32 });
-
-    var dit: dit_stream.Index = .{ .arena = std.heap.ArenaAllocator.init(a), .tensors = .empty };
-    defer dit.deinit();
-    const ar2 = dit.arena.allocator();
-    try dit.tensors.put(ar2, "blocks.0.attn.qkv_proj.weight", .{ .shape = .{ 2, 2 }, .dtype = .u32, .offset = 0, .nbytes = 16 });
-
-    // Write minimal dit file for scanHeader - use fixture if exists
-    _ = config;
-    _ = admit;
-    // admit() needs real file path; planStreamed unit tests cover sizing.
+    const body = try formatJson(a, .{
+        .verdict = .busy,
+        .dit_total_gib = 1.5,
+        .block_stream_gib = 0.2,
+        .non_block_gib = 0.8,
+        .peak_pass = "encode",
+        .peak_gib = 12.3,
+        .free_now_gib = 8.0,
+        .mac_can_give_gib = 20.0,
+        .message = "busy now",
+    });
+    defer a.free(body);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"verdict\":\"busy\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"peak_pass\":\"encode\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"peak_gib\":12.30") != null);
 }

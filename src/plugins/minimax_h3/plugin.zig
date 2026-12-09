@@ -1067,7 +1067,7 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
         }
     }
 
-    if (admission_only and dit_streaming) {
+    if (dit_streaming) {
         var te_h = dit_stream_mod.scanHeader(gpa, paths.text_encoder) catch return bad("text_encoder header unreadable");
         defer te_h.deinit();
         var lora_bytes: u64 = 0;
@@ -1095,13 +1095,24 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
             mem.host_avail,
             mem.total,
         ) catch return job.failure(error.OutOfMemory, "admission failed");
-        const body = admission_mod.formatJson(gpa, rep) catch return Verdict.refuse(.busy, "out of memory");
-        defer gpa.free(body);
-        const wrapped = std.fmt.allocPrint(gpa, "{{{s}}}", .{body}) catch return Verdict.refuse(.busy, "out of memory");
-        gpa.free(e.result);
-        e.result = wrapped;
-        if (rep.verdict != .ok) return Verdict.named(.unsupported, rep.message);
-        return .ok;
+        if (admission_only) {
+            const body = admission_mod.formatJson(gpa, rep) catch return Verdict.refuse(.busy, "out of memory");
+            defer gpa.free(body);
+            const wrapped = std.fmt.allocPrint(gpa, "{{{s}}}", .{body}) catch return Verdict.refuse(.busy, "out of memory");
+            gpa.free(e.result);
+            e.result = wrapped;
+            if (rep.verdict != .ok) return switch (rep.verdict) {
+                .busy => Verdict.named(.busy, rep.message),
+                .cannot => Verdict.named(.unsupported, rep.message),
+                .ok => unreachable,
+            };
+            return .ok;
+        }
+        if (rep.verdict != .ok) return switch (rep.verdict) {
+            .busy => Verdict.named(.busy, rep.message),
+            .cannot => Verdict.named(.unsupported, rep.message),
+            .ok => unreachable,
+        };
     }
 
     var res = h3.generate(gpa, io, paths, .{

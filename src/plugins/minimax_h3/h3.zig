@@ -41,6 +41,7 @@ const h3_glue = @import("glue.zig");
 const h3_split = @import("cluster.zig");
 const h3_vsa = @import("vsa.zig");
 const dit_stream_mod = @import("dit_stream.zig");
+const te_stream_mod = @import("te_stream.zig");
 const admission_mod = @import("admission.zig");
 const add_norm = @import("../../sdk/blocks/norms/add_norm.zig");
 const ane = @import("../../sdk/ane/offload.zig");
@@ -3350,6 +3351,16 @@ pub const TextEncoder = struct {
     vision: ?mage_flow.VisionTower = null,
 
     pub fn load(allocator: std.mem.Allocator, w: *const Weights, cfg: TeConfig, dt: mlx.mlx_dtype, s: S) !TextEncoder {
+        var self = try loadEmbedOnly(allocator, w, cfg, dt, s);
+        self.layers = try allocator.alloc(TeLayerW, cfg.layers);
+        errdefer allocator.free(self.layers);
+        for (0..cfg.layers) |i| {
+            self.layers[i] = try loadLayer(allocator, w, @intCast(i), cfg, dt, s);
+        }
+        return self;
+    }
+
+    pub fn loadEmbedOnly(allocator: std.mem.Allocator, w: *const Weights, cfg: TeConfig, dt: mlx.mlx_dtype, s: S) !TextEncoder {
         var self: TextEncoder = undefined;
         self.allocator = allocator;
         self.cfg = cfg;
@@ -3359,39 +3370,35 @@ pub const TextEncoder = struct {
         defer _ = mlx.mlx_array_free(raw);
         self.embed_table = try astype(raw, dt, s);
         errdefer _ = mlx.mlx_array_free(self.embed_table);
-
-        self.layers = try allocator.alloc(TeLayerW, cfg.layers);
-        errdefer allocator.free(self.layers);
-        const a = allocator;
-        for (self.layers, 0..) |*layer, i| {
-            const p = try std.fmt.allocPrint(a, "model.layers.{d}", .{i});
-            defer a.free(p);
-            const names = .{ "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj" };
-            var lin: [7]MfLinear = undefined;
-            const in_dims = [7]c_int{ cfg.hidden, cfg.hidden, cfg.hidden, cfg.heads * cfg.head_dim, cfg.hidden, cfg.hidden, cfg.intermediate };
-            inline for (names, 0..) |nm, j| {
-                const full = try std.fmt.allocPrint(a, "{s}.{s}", .{ p, nm });
-                defer a.free(full);
-                lin[j] = try MfLinear.load(w, a, full, @intCast(in_dims[j]), dt, s);
-            }
-            // Norm weights stay f32: mlx_fast_rms_norm upcasts activations, and
-            // a bf16 norm weight reintroduces the late-layer outlier divergence
-            // mage_flow.zig documents.
-            layer.* = .{
-                .input_ln = try ownWeightAs(w, a, p, ".input_layernorm.weight", mlx.mlx_dtype.float32, s),
-                .post_ln = try ownWeightAs(w, a, p, ".post_attention_layernorm.weight", mlx.mlx_dtype.float32, s),
-                .qw = lin[0],
-                .kw = lin[1],
-                .vw = lin[2],
-                .ow = lin[3],
-                .q_norm = try ownWeightAs(w, a, p, ".self_attn.q_norm.weight", mlx.mlx_dtype.float32, s),
-                .k_norm = try ownWeightAs(w, a, p, ".self_attn.k_norm.weight", mlx.mlx_dtype.float32, s),
-                .gate_w = lin[4],
-                .up_w = lin[5],
-                .down_w = lin[6],
-            };
-        }
+        self.layers = &.{};
         return self;
+    }
+
+    pub fn loadLayer(allocator: std.mem.Allocator, w: *const Weights, i: u32, cfg: TeConfig, dt: mlx.mlx_dtype, s: S) !TeLayerW {
+        const a = allocator;
+        const p = try std.fmt.allocPrint(a, "model.layers.{d}", .{i});
+        defer a.free(p);
+        const names = .{ "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj" };
+        var lin: [7]MfLinear = undefined;
+        const in_dims = [7]c_int{ cfg.hidden, cfg.hidden, cfg.hidden, cfg.heads * cfg.head_dim, cfg.hidden, cfg.hidden, cfg.intermediate };
+        inline for (names, 0..) |nm, j| {
+            const full = try std.fmt.allocPrint(a, "{s}.{s}", .{ p, nm });
+            defer a.free(full);
+            lin[j] = try MfLinear.load(w, a, full, @intCast(in_dims[j]), dt, s);
+        }
+        return .{
+            .input_ln = try ownWeightAs(w, a, p, ".input_layernorm.weight", mlx.mlx_dtype.float32, s),
+            .post_ln = try ownWeightAs(w, a, p, ".post_attention_layernorm.weight", mlx.mlx_dtype.float32, s),
+            .qw = lin[0],
+            .kw = lin[1],
+            .vw = lin[2],
+            .ow = lin[3],
+            .q_norm = try ownWeightAs(w, a, p, ".self_attn.q_norm.weight", mlx.mlx_dtype.float32, s),
+            .k_norm = try ownWeightAs(w, a, p, ".self_attn.k_norm.weight", mlx.mlx_dtype.float32, s),
+            .gate_w = lin[4],
+            .up_w = lin[5],
+            .down_w = lin[6],
+        };
     }
 
     /// Load the Qwen3-VL vision tower out of the SAME weight map. Separate from
@@ -3452,6 +3459,11 @@ pub const TextEncoder = struct {
     ///   - the vision rows carry adaLN modality tag 0 in the DiT, widened over
     ///     the flanking delimiters.
     pub fn encodeItems(self: *const TextEncoder, allocator: std.mem.Allocator, items: []const PresentItem, s: S) !EncodedPrompt {
+        return self.encodeItemsOpt(allocator, items, null, s);
+    }
+
+  /// When `te_path` is set, each LM layer is loaded from that file for one forward only.
+    pub fn encodeItemsOpt(self: *const TextEncoder, allocator: std.mem.Allocator, items: []const PresentItem, te_path: ?[]const u8, s: S) !EncodedPrompt {
         const cfg = self.cfg;
         var n_vision: usize = 0;
         for (items) |it| if (it == .vision) {
@@ -3525,19 +3537,7 @@ pub const TextEncoder = struct {
         const mask = try causalMask(seq, self.dtype, s);
         defer _ = mlx.mlx_array_free(mask);
 
-        // 4. Layers, with the DeepStack taps folded in after the first three.
-        for (self.layers, 0..) |*layer, li| {
-            const nx = try self.layerForward(layer, x, mask, rope, seq, s);
-            _ = mlx.mlx_array_free(x);
-            x = nx;
-            if (li < 3 and spans.items.len > 0) {
-                const pad = try self.deepstackPadded(allocator, seq_u, spans.items, ds_blocks.items, li, s);
-                defer _ = mlx.mlx_array_free(pad);
-                const summed = try addA(x, pad, s);
-                _ = mlx.mlx_array_free(x);
-                x = summed;
-            }
-        }
+        x = try self.forwardLmStack(allocator, te_path, x, mask, rope, seq, seq_u, spans.items, ds_blocks.items, s);
         const out = try reshape(x, &[_]c_int{ seq, cfg.hidden }, s);
         _ = mlx.mlx_array_free(x);
         errdefer _ = mlx.mlx_array_free(out);
@@ -3546,6 +3546,43 @@ pub const TextEncoder = struct {
             .hidden = out,
             .tags = try h3v.tokenTags(allocator, seq_u, spans.items),
         };
+    }
+
+    fn forwardLmStack(
+        self: *const TextEncoder,
+        allocator: std.mem.Allocator,
+        te_path: ?[]const u8,
+        x: mlx.mlx_array,
+        mask: mlx.mlx_array,
+        rope: RopeTables,
+        seq: c_int,
+        seq_u: u32,
+        spans: []const h3v.Span,
+        ds_blocks: []const [3]mlx.mlx_array,
+        s: S,
+    ) !mlx.mlx_array {
+        var h = x;
+        for (0..self.cfg.layers) |li| {
+            const nx = if (te_path) |path| blk: {
+                te_stream_mod.setFilter(.{ .retain_layer = @intCast(li), .skip_vision = true });
+                defer te_stream_mod.setFilter(null);
+                var w = try model_mod.loadWeightsSingleFileOpt(allocator, path, .{ .skip = te_stream_mod.loadSkipKey });
+                defer w.deinit();
+                var layer = try loadLayer(allocator, &w, @intCast(li), self.cfg, self.dtype, s);
+                defer layer.deinit();
+                break :blk try self.layerForward(&layer, h, mask, rope, seq, s);
+            } else try self.layerForward(&self.layers[li], h, mask, rope, seq, s);
+            _ = mlx.mlx_array_free(h);
+            h = nx;
+            if (li < 3 and spans.len > 0) {
+                const pad = try self.deepstackPadded(allocator, seq_u, spans, ds_blocks, li, s);
+                defer _ = mlx.mlx_array_free(pad);
+                const summed = try addA(h, pad, s);
+                _ = mlx.mlx_array_free(h);
+                h = summed;
+            }
+        }
+        return h;
     }
 
     fn embedIds(self: *const TextEncoder, ids: []const i32, s: S) !mlx.mlx_array {
@@ -5960,30 +5997,39 @@ fn generateOne(
         const needs_vision = for (present.items) |it| {
             if (it == .vision) break true;
         } else false;
-        // The weights map is opened only when something has to be read from it.
+        const te_stream = req.dit_streaming and req.resident == null;
         var tw: ?Weights = null;
         defer if (tw) |*w| w.deinit();
-        if (req.resident == null or req.resident.?.te == null or (needs_vision and req.resident.?.te.?.vision == null))
+        if (!te_stream and (req.resident == null or req.resident.?.te == null or (needs_vision and req.resident.?.te.?.vision == null)))
             tw = try model_mod.loadWeightsSingleFile(allocator, paths.text_encoder);
         var te_local: ?TextEncoder = null;
         defer if (te_local) |*t| t.deinit();
         const te: *TextEncoder = if (req.resident) |r| rb: {
             if (r.te == null) r.te = try TextEncoder.load(allocator, &tw.?, req.geometry.te, dt, s) else log.info("[minimax-h3] text encoder: resident hit\n", .{});
             break :rb &r.te.?;
+        } else if (te_stream) sb: {
+            te_stream_mod.setFilter(.{ .skip_vision = !needs_vision });
+            defer te_stream_mod.setFilter(null);
+            tw = try model_mod.loadWeightsSingleFileOpt(allocator, paths.text_encoder, .{ .skip = te_stream_mod.loadSkipKey });
+            te_local = try TextEncoder.loadEmbedOnly(allocator, &tw.?, req.geometry.te, dt, s);
+            break :sb &te_local.?;
         } else lb: {
             te_local = try TextEncoder.load(allocator, &tw.?, req.geometry.te, dt, s);
             break :lb &te_local.?;
         };
-        // The tower is 1.2 GB and only the presentation knows whether anything
-        // needs it — a keyframe with vision blocks off, or an audio-only ref
-        // set, does not.
-        if (needs_vision and te.vision == null) try te.loadVision(&tw.?, s);
-        var e = try te.encodeItems(allocator, present.items, s);
+        if (needs_vision and te.vision == null) {
+            if (te_stream) {
+                te_stream_mod.setFilter(.{ .retain_layer = null, .skip_vision = false });
+                defer te_stream_mod.setFilter(null);
+                var wv = try model_mod.loadWeightsSingleFileOpt(allocator, paths.text_encoder, .{ .skip = te_stream_mod.loadSkipKey });
+                defer wv.deinit();
+                try te.loadVision(&wv, s);
+            } else try te.loadVision(&tw.?, s);
+        }
+        const te_path: ?[]const u8 = if (te_stream) paths.text_encoder else null;
+        var e = try te.encodeItemsOpt(allocator, present.items, te_path, s);
         errdefer e.deinit();
         try mlx.check(mlx.mlx_array_eval(e.hidden));
-        // Read while the encoder is still resident: this stage is one term of
-        // `config.peakBytes`, and a bill nobody can check against the running
-        // process is how the DiT term stayed 12 GiB wrong for months.
         _ = mlx.mlx_get_active_memory(&te_active);
         break :blk e;
     };
@@ -5992,11 +6038,12 @@ fn generateOne(
     _ = mlx.mlx_clear_cache();
     const te_len: u32 = @intCast(mlx.getShape(text_hidden)[0]);
     const te_ms = phase_timer.lapMs();
+    const te_mode: []const u8 = if (req.resident != null) "kept" else if (req.dit_streaming) "layer-streamed" else "released";
     log.info("[minimax-h3] text encoded ({d} rows, {d} vision), encoder resident {d:.2} GB, {s} ({d} ms load+encode)\n", .{
         te_len,
         te_len - @as(u32, @intCast(ids.len)),
         @as(f64, @floatFromInt(te_active)) / (1024.0 * 1024.0 * 1024.0),
-        if (req.resident != null) "kept" else "released",
+        te_mode,
         te_ms,
     });
 
