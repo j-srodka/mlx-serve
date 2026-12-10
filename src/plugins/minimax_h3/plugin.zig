@@ -908,6 +908,13 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     const stream_rows = rows + h3.MAX_STREAM_PROMPT_TOKENS;
     const activations = config.activationBytes(rows, bcast_row);
     if (dit_streaming) _ = e.resident.release();
+    // The streamed estimate bills the encoder's prompt forward as a FUSED attention pass (no heads x tokens x
+    // tokens scores, see `stream_budget.teTransientBytes`). MLX is verified to fuse only at the shipped
+    // encoder's head width, so a pack outside that envelope is refused by name here — before a header walk, a
+    // weight load or one conditioning pass — instead of being admitted on a reserve that does not cover the
+    // fallback's scores.
+    if (dit_streaming and h3.streamTeHeadDimRefusal(e.geometry.te.head_dim))
+        return Verdict.named(.unsupported, h3.te_head_dim_refusal);
     const mem = memNow(req);
     const plan = if (dit_streaming) null else residentFor(e, dir, activations, mem);
     var streamed_estimate: ?config.stream_budget.Estimate = null;
@@ -1838,6 +1845,40 @@ test "minimax_h3 plugin: token reduction is refused on a shallow model by name" 
     const shallow = try pack.run("{\"prompt\":\"x\",\"token_reduction\":true,\"width\":864,\"height\":480,\"fast\":false,\"num_frames\":5}");
     try testing.expect(shallow == .refused);
     try testing.expectEqualStrings("token_reduction needs a model with more than 40 blocks", shallow.refused.why.slice());
+}
+
+test "minimax_h3 plugin: a streamed request is refused for a text encoder outside the fused head width" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The conformance pack's encoder is head_dim 32; the shipped pack (the only verified fused width) is 128.
+    var pack = try MediaPack.open(a);
+    defer pack.close();
+    const narrow = try pack.run("{\"prompt\":\"x\",\"dit_streaming\":true,\"width\":64,\"height\":64,\"num_frames\":5}");
+    try testing.expect(narrow == .refused);
+    try testing.expectEqualStrings("dit_streaming needs the shipped text encoder's head_dim 128, the only width MLX is verified to fuse attention at: send the request unstreamed", narrow.refused.why.slice());
+}
+
+test "minimax_h3 plugin: a streamed request with the shipped fused head width passes the envelope gate" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Same weights, the encoder's head width set to 128 — config only, as nothing here loads a weight.
+    const fx = try conformanceFixture(a);
+    const files = try a.alloc(sdk.fixture.File, fx.files.len);
+    for (fx.files, files) |file, *dst| {
+        dst.* = if (std.mem.eql(u8, file.name, "config.json"))
+            .{ .name = file.name, .bytes = try std.mem.replaceOwned(u8, a, file.bytes, "\"head_dim\":32", "\"head_dim\":128") }
+        else
+            file;
+    }
+    var pack = try MediaPack.openFixture(a, .{ .files = files, .body = fx.body });
+    defer pack.close();
+    const streamed = try pack.run("{\"prompt\":\"x\",\"dit_streaming\":true,\"width\":64,\"height\":64,\"num_frames\":5}");
+    // Past the envelope gate, the fixture's unquantized blocks are what refuse it — never the head width.
+    try testing.expect(streamed == .refused);
+    try testing.expect(std.mem.indexOf(u8, streamed.refused.why.slice(), "head_dim 128") == null);
+    try testing.expect(std.mem.indexOf(u8, streamed.refused.why.slice(), "affine-quantized") != null);
 }
 
 test "minimax_h3 plugin: short sidecar pins without refine are refused before weights load" {

@@ -86,9 +86,11 @@ fn tableBytes(r: Request) !u64 {
 ///   - the residual/norm hidden states (`xn`, `h1`, `hn`, the closing add) — 4 x hidden;
 ///   - q, k, v and the attention output — 2 x inner + 2 x kv_inner;
 /// plus the additive causal mask, one row per token: tokens x tokens.
-/// The SDPA is fused (`g.sdpa`), so it never materializes the heads x tokens x tokens score matrix — that is why
-/// the score matrix is not billed here, and why this bound is the MLP's 3 x intermediate that a 0.30 GiB flat
-/// allowance could not have covered at 25600 wide.
+/// The score matrix is NOT billed, because this bound only holds inside the fused envelope: MLX is verified to fuse
+/// `g.sdpa` at the shipped encoder's head_dim 128, where no heads x tokens x tokens array materializes, and
+/// `plugin.step` refuses a streamed request by name for any other head width rather than reserve this figure for
+/// a pack whose attention falls back to the unfused (score-materializing) path. The MLP trio below is the term the
+/// old 0.30 GiB flat allowance could not have covered at 25600 wide.
 fn teTransientBytes(d: TeDims) !u64 {
     const per_token = blk: {
         const h = try std.math.mul(u64, d.hidden, 4);
@@ -255,16 +257,21 @@ test "admission: the streamed encode phase covers the text encoder's transient a
         .video_vae_bytes = 5207808496,
         .audio_vae_bytes = 605254808,
     };
-    const e = try estimate(f, .{ .rows = 7071, .width = 864, .height = 480, .frames = 56, .steps = 6, .lora_bytes = 779849816, .te = dims });
-    const encode_bytes = e.encode_gib * @as(f64, @floatFromInt(gib));
-    // The phase covers the layer's weights, the embedding and every buffer the layer holds at once.
+    const padded = try estimate(f, .{ .rows = 7071, .width = 864, .height = 480, .frames = 56, .steps = 6, .lora_bytes = 779849816, .te = dims });
+    // Compared BEFORE the estimate's 1.10 safety factor: the 10% margin alone must not be what covers a term, or
+    // dropping the mask (32 MiB) or the attention buffers would still pass.
+    const encode_bytes = padded.encode_gib / 1.10 * @as(f64, @floatFromInt(gib));
+    // The phase prices the layer's weights, the embedding and every buffer the layer holds at once.
     const needed = f.te_layer_bytes + f.te_embed_bytes + claimed;
-    try std.testing.expect(encode_bytes > @as(f64, @floatFromInt(needed)));
+    try std.testing.expectApproxEqAbs(@as(f64, @floatFromInt(needed)), encode_bytes, 1.0);
+    // Each component is load-bearing: dropping any one of them breaks that equality by more than a float ulp.
+    try std.testing.expect(encode_bytes - @as(f64, @floatFromInt(f.te_layer_bytes + f.te_embed_bytes + claimed - mask)) > 1e6);
+    try std.testing.expect(encode_bytes - @as(f64, @floatFromInt(f.te_layer_bytes + f.te_embed_bytes + claimed - attn_sized)) > 1e6);
     // And the transient is priced from the geometry: a wider encoder prices wider.
     var wider = dims;
     wider.intermediate *= 2;
     const wide = try estimate(f, .{ .rows = 7071, .width = 864, .height = 480, .frames = 56, .steps = 6, .lora_bytes = 779849816, .te = wider });
-    try std.testing.expectApproxEqAbs(@as(f64, @floatFromInt(mlp_trio)) / @as(f64, @floatFromInt(gib)) * 1.10, wide.encode_gib - e.encode_gib, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, @floatFromInt(mlp_trio)) / @as(f64, @floatFromInt(gib)) * 1.10, wide.encode_gib - padded.encode_gib, 1e-9);
 }
 
 test "admission: an encode-dominated TE geometry cannot hide behind the decode term" {

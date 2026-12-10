@@ -11,6 +11,15 @@ pub const AUDIO_ONLY_STEPS: u32 = 9;
 /// prompt rows (the TE's causal mask and the DiT rows they become), so a longer prompt would exceed
 /// what the scheduler reserved; `generateOne` refuses it before the text encoder's weights load.
 pub const MAX_STREAM_PROMPT_TOKENS: u32 = 4096;
+/// The only text-encoder head width the streamed estimate's fused-attention assumption holds for: MLX verifies
+/// fusion at 128, the shipped pack's Qwen3 (`config.json` `text_encoder.head_dim`). A wider head takes MLX's
+/// unfused fallback, which materializes the heads x tokens x tokens scores that `teTransientBytes` does not bill.
+pub const STREAM_TE_HEAD_DIM: u32 = 128;
+
+pub fn streamTeHeadDimRefusal(head_dim: c_int) bool {
+    return head_dim != @as(c_int, @intCast(STREAM_TE_HEAD_DIM));
+}
+
 pub const MAX_UNIQUE_T = 4;
 pub const AUDIO_LATENT_FPS: u32 = 40;
 /// Spatial compression: VAE 16x, then the DiT's 2x2 patch → 32x effective.

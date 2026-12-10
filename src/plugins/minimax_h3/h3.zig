@@ -5271,6 +5271,12 @@ pub fn streamPromptRefusal(tokens: usize) bool {
     return tokens > MAX_STREAM_PROMPT_TOKENS;
 }
 
+/// The streamed estimate bills the encoder's attention as fused, which MLX verifies only at the shipped
+/// encoder's head width; a pack outside that envelope is streamed-not, never under-reserved.
+pub const STREAM_TE_HEAD_DIM = geometry.STREAM_TE_HEAD_DIM;
+pub const te_head_dim_refusal = "dit_streaming needs the shipped text encoder's head_dim 128, the only width MLX is verified to fuse attention at: send the request unstreamed";
+pub const streamTeHeadDimRefusal = geometry.streamTeHeadDimRefusal;
+
 pub const AudioHoldRange = struct {
     start: u32,
     end: u32,
