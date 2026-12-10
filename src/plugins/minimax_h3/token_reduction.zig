@@ -104,9 +104,9 @@ pub const State = struct {
                 defer _ = mlx.mlx_array_free(base_row);
                 const orig_row = try mlxSliceRows(self.original, @intCast(row), @intCast(row + 1), s);
                 defer _ = mlx.mlx_array_free(orig_row);
-                const delta = try mlxSub(pred, base_row, s);
-                defer _ = mlx.mlx_array_free(delta);
-                break :blk try mlxAdd(orig_row, delta, s);
+                // h3c: f32 (pred - baseline) + original, one bf16 store. Rounding the
+                // delta first (257 → 256) shifts the restored pair.
+                break :blk try mlxRestoreRow(orig_row, pred, base_row, s);
             };
             try out_parts.append(a, restored);
         }
@@ -267,6 +267,28 @@ fn mlxRowAvg(a: mlx.mlx_array, b: mlx.mlx_array, s: S) !mlx.mlx_array {
     return mlxMulScalar(sum, 0.5, s);
 }
 
+fn mlxAs(x: mlx.mlx_array, dt: mlx.mlx_dtype, s: S) !mlx.mlx_array {
+    var o = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_astype(&o, x, dt, s));
+    return o;
+}
+
+/// `original + (prediction - baseline)` in f32, then one cast back to `orig`'s dtype.
+fn mlxRestoreRow(orig: mlx.mlx_array, pred: mlx.mlx_array, base: mlx.mlx_array, s: S) !mlx.mlx_array {
+    const dt = mlx.mlx_array_dtype(orig);
+    const o = try mlxAs(orig, .float32, s);
+    defer _ = mlx.mlx_array_free(o);
+    const p = try mlxAs(pred, .float32, s);
+    defer _ = mlx.mlx_array_free(p);
+    const b = try mlxAs(base, .float32, s);
+    defer _ = mlx.mlx_array_free(b);
+    const delta = try mlxSub(p, b, s);
+    defer _ = mlx.mlx_array_free(delta);
+    const sum = try mlxAdd(o, delta, s);
+    defer _ = mlx.mlx_array_free(sum);
+    return mlxAs(sum, dt, s);
+}
+
 const testing = std.testing;
 
 test "token reduction refusal at 256² and layers 40" {
@@ -346,4 +368,176 @@ test "token reduction restore parent maps pair siblings" {
     defer plan.deinit(a);
     try testing.expectEqual(plan.parents[vs + 0], vs + 0);
     try testing.expectEqual(plan.parents[vs + 1], vs + 0);
+}
+
+fn readF32(a: std.mem.Allocator, x: mlx.mlx_array, s: S) ![]f32 {
+    const f = try mlxAs(x, .float32, s);
+    defer _ = mlx.mlx_array_free(f);
+    const c = try mlxContig(f, s);
+    defer _ = mlx.mlx_array_free(c);
+    try mlx.check(mlx.mlx_array_eval(c));
+    const n: usize = @intCast(mlx.mlx_array_size(c));
+    const raw = mlx.mlx_array_data_float32(c) orelse return error.NoData;
+    return a.dupe(f32, raw[0..n]);
+}
+
+fn gridValue(t: u32, y: u32, x: u32, k: u32) f32 {
+    return @floatFromInt(10000 * t + 100 * y + x + k);
+}
+
+const Grid = struct { prefix: u32, latent_t: u32, spatial_h: u32, spatial_w: u32, kdim: u32 };
+
+fn gridCoords(g: Grid, full_row: u32) struct { t: u32, y: u32, x: u32 } {
+    const local = full_row - g.prefix;
+    const frame = g.spatial_h * g.spatial_w;
+    return .{ .t = local / frame, .y = (local % frame) / g.spatial_w, .x = local % g.spatial_w };
+}
+
+fn fillGrid(buf: []f32, g: Grid) void {
+    for (0..g.prefix) |r| for (0..g.kdim) |k| {
+        buf[r * g.kdim + k] = -1000 - @as(f32, @floatFromInt(r));
+    };
+    var row: u32 = g.prefix;
+    for (0..g.latent_t) |t| for (0..g.spatial_h) |y| for (0..g.spatial_w) |x| {
+        for (0..g.kdim) |k| buf[row * g.kdim + k] = gridValue(@intCast(t), @intCast(y), @intCast(x), @intCast(k));
+        row += 1;
+    };
+}
+
+fn expectGradientRoundTrip(g: Grid, mutate: bool) !void {
+    const a = testing.allocator;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const video = g.latent_t * g.spatial_h * g.spatial_w;
+    var plan = (try planFromLayout(a, .{
+        .seq_len = g.prefix + video,
+        .video_target_start = g.prefix,
+        .video_rows = video,
+        .latent_t = g.latent_t,
+        .latent_h = g.spatial_h * 2,
+        .latent_w = g.spatial_w * 2,
+    })) orelse return error.TestExpectedError;
+    defer plan.deinit(a);
+
+    const n = plan.full_rows * g.kdim;
+    const orig = try a.alloc(f32, n);
+    defer a.free(orig);
+    fillGrid(orig, g);
+    var h = mlx.mlx_array_new_data(orig.ptr, &[_]c_int{ @intCast(plan.full_rows), @intCast(g.kdim) }, 2, .float32);
+    defer _ = mlx.mlx_array_free(h);
+    var st: State = .{};
+    defer st.deinit();
+    try st.enterAfterBlock3(&h, &plan, a, s);
+
+    const pooled = try readF32(a, h, s);
+    defer a.free(pooled);
+    try testing.expectEqual(plan.reduced_rows * g.kdim, @as(u32, @intCast(pooled.len)));
+    const rw = (g.spatial_w + 1) / 2;
+    const frame = g.spatial_h * g.spatial_w;
+    for (0..g.prefix) |ri| for (0..g.kdim) |k| {
+        try testing.expectApproxEqAbs(orig[ri * g.kdim + k], pooled[ri * g.kdim + k], 1e-4);
+    };
+    var seen: u32 = g.prefix;
+    for (0..g.latent_t) |t| for (0..g.spatial_h) |y| for (0..rw) |px| {
+        const even: u32 = @intCast(px * 2);
+        const first = g.prefix + @as(u32, @intCast(t)) * frame + @as(u32, @intCast(y)) * g.spatial_w + even;
+        const second = if (even + 1 < g.spatial_w) first + 1 else first;
+        const c0 = gridCoords(g, first);
+        const c1 = gridCoords(g, second);
+        try testing.expectEqual(c0.t, c1.t);
+        try testing.expectEqual(c0.y, c1.y);
+        if (even + 1 < g.spatial_w) try testing.expectEqual(c0.x + 1, c1.x) else {
+            try testing.expectEqual(first, second);
+            try testing.expectEqual(g.spatial_w - 1, c0.x);
+        }
+        for (0..g.kdim) |k| {
+            const got = pooled[seen * g.kdim + k];
+            if (first == second) {
+                try testing.expectApproxEqAbs(orig[first * g.kdim + k], got, 1e-4);
+            } else {
+                const avg = (orig[first * g.kdim + k] + orig[second * g.kdim + k]) * 0.5;
+                try testing.expectApproxEqAbs(avg, got, 1e-4);
+            }
+        }
+        seen += 1;
+    };
+    try testing.expectEqual(plan.reduced_rows, seen);
+
+    var delta_host: []f32 = &.{};
+    if (mutate) {
+        delta_host = try a.alloc(f32, plan.reduced_rows * g.kdim);
+        for (0..plan.reduced_rows) |ri| for (0..g.kdim) |k| {
+            delta_host[ri * g.kdim + k] = @floatFromInt(ri + 1);
+        };
+        const d = mlx.mlx_array_new_data(delta_host.ptr, &[_]c_int{ @intCast(plan.reduced_rows), @intCast(g.kdim) }, 2, .float32);
+        defer _ = mlx.mlx_array_free(d);
+        const summed = try mlxAdd(h, d, s);
+        try mlx.check(mlx.mlx_array_eval(summed));
+        _ = mlx.mlx_array_free(h);
+        h = summed;
+    }
+    defer if (mutate) a.free(delta_host);
+
+    try st.leaveBeforeRestore(&h, &plan, a, s);
+    const back = try readF32(a, h, s);
+    defer a.free(back);
+    try testing.expectEqual(n, @as(u32, @intCast(back.len)));
+    const rw_back = (g.spatial_w + 1) / 2;
+    for (0..plan.full_rows) |row| {
+        const parent: u32 = if (row < g.prefix) @intCast(row) else blk: {
+            const local = @as(u32, @intCast(row)) - g.prefix;
+            break :blk g.prefix + (local / g.spatial_w) * rw_back + (local % g.spatial_w) / 2;
+        };
+        const add: f32 = if (mutate) delta_host[parent * g.kdim] else 0;
+        for (0..g.kdim) |k| try testing.expectApproxEqAbs(orig[row * g.kdim + k] + add, back[row * g.kdim + k], 1e-3);
+    }
+}
+
+test "token reduction spatial gradient pools on its own axis and restores" {
+    const small: Grid = .{ .prefix = 3, .latent_t = 2, .spatial_h = 2, .spatial_w = 3, .kdim = 2 };
+    try expectGradientRoundTrip(small, false);
+    const req7: Grid = .{ .prefix = 4, .latent_t = 17, .spatial_h = 15, .spatial_w = 27, .kdim = 1 };
+    try expectGradientRoundTrip(req7, false);
+}
+
+test "token reduction restore adds each reduced row's own delta" {
+    const small: Grid = .{ .prefix = 3, .latent_t = 2, .spatial_h = 2, .spatial_w = 3, .kdim = 2 };
+    try expectGradientRoundTrip(small, true);
+}
+
+test "token reduction bf16 restore rounds the sum once" {
+    const a = testing.allocator;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var plan = (try planFromLayout(a, .{
+        .seq_len = 2,
+        .video_target_start = 0,
+        .video_rows = 2,
+        .latent_t = 1,
+        .latent_h = 2,
+        .latent_w = 4,
+    })) orelse return error.TestExpectedError;
+    defer plan.deinit(a);
+    try testing.expectEqual(@as(u32, 1), plan.reduced_rows);
+
+    var raw = [_]f32{ -256, 254 };
+    const f32h = mlx.mlx_array_new_data(&raw, &[_]c_int{ 2, 1 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(f32h);
+    var h = try mlxAs(f32h, .bfloat16, s);
+    defer _ = mlx.mlx_array_free(h);
+    var st: State = .{};
+    defer st.deinit();
+    try st.enterAfterBlock3(&h, &plan, a, s);
+    var pred = [_]f32{256};
+    const pf = mlx.mlx_array_new_data(&pred, &[_]c_int{ 1, 1 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(pf);
+    const pb = try mlxAs(pf, .bfloat16, s);
+    _ = mlx.mlx_array_free(h);
+    h = pb;
+    try st.leaveBeforeRestore(&h, &plan, a, s);
+    const got = try readF32(a, h, s);
+    defer a.free(got);
+    try testing.expectEqual(@as(usize, 2), got.len);
+    try testing.expectApproxEqAbs(@as(f32, 1), got[0], 0);
+    try testing.expectApproxEqAbs(@as(f32, 512), got[1], 0);
 }

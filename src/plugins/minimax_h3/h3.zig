@@ -1640,7 +1640,17 @@ pub fn buildRope(
     dt: mlx.mlx_dtype,
     s: S,
 ) !RopeTables {
-    const n = layout.seq_len;
+    return ropeFromPositions(allocator, layout.position_ids, layout.seq_len, inv_freq, dt, s);
+}
+
+fn ropeFromPositions(
+    allocator: std.mem.Allocator,
+    pos_f64: []const f64,
+    n: u32,
+    inv_freq: mlx.mlx_array,
+    dt: mlx.mlx_dtype,
+    s: S,
+) !RopeTables {
     const nf = mlx.getShape(inv_freq)[0]; // 16
     const half: usize = @as(usize, @intCast(nf)) * 3; // 48
 
@@ -1648,7 +1658,7 @@ pub fn buildRope(
     // and casts here, so this cast is the reference's, not a shortcut.
     const pos_f32 = try allocator.alloc(f32, @as(usize, n) * 3);
     defer allocator.free(pos_f32);
-    for (layout.position_ids, 0..) |v, i| pos_f32[i] = @floatCast(v);
+    for (pos_f64[0 .. @as(usize, n) * 3], 0..) |v, i| pos_f32[i] = @floatCast(v);
 
     const shape = [_]c_int{ @intCast(n), 3, 1 };
     const pos = mlx.mlx_array_new_data(pos_f32.ptr, &shape, 3, mlx.mlx_dtype.float32);
@@ -1969,44 +1979,26 @@ fn buildRowModReduced(a: std.mem.Allocator, plan: *const tr_mod.Plan, runs: []co
     return mlx.mlx_array_new_data(rows.ptr, &shape, 1, .int32);
 }
 
-/// One sequence index from rope cos/sin (axis 1 when `[1, S, 1, half]`).
-fn sliceRopeSeqRow(x: mlx.mlx_array, row: c_int, s: S) !mlx.mlx_array {
-    const shp = mlx.getShape(x);
-    const seq_ax: usize = if (shp.len == 4) 1 else 0;
-    var start: [8]c_int = @splat(0);
-    var stop: [8]c_int = undefined;
-    var step: [8]c_int = @splat(1);
-    for (shp, 0..) |d, i| stop[i] = @intCast(d);
-    start[seq_ax] = row;
-    stop[seq_ax] = row + 1;
-    var o = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(o);
-    try mlx.check(mlx.mlx_slice(&o, x, &start, shp.len, &stop, shp.len, &step, shp.len, s));
-    return contig(o, s);
-}
-
-/// Gather rotary tables along pooled rows (h3c `reduced_rope_*`, not a head prefix).
-fn buildReducedRope(a: std.mem.Allocator, full: RopeTables, plan: *const tr_mod.Plan, s: S) !RopeTables {
-    var cos_parts: std.ArrayList(mlx.mlx_array) = .empty;
-    defer {
-        for (cos_parts.items) |p| _ = mlx.mlx_array_free(p);
-        cos_parts.deinit(a);
-    }
-    var sin_parts: std.ArrayList(mlx.mlx_array) = .empty;
-    defer {
-        for (sin_parts.items) |p| _ = mlx.mlx_array_free(p);
-        sin_parts.deinit(a);
-    }
+/// Reduced RoPE from the midpoint of each pair's (t,h,w), then the same
+/// inv_freq angles as the full tables (h3c `prepare_rope`). Averaging cos/sin,
+/// or copying the even token, shifts the pair a half column left of h3c.
+fn buildReducedRope(
+    a: std.mem.Allocator,
+    positions: []const f64,
+    inv_freq: mlx.mlx_array,
+    plan: *const tr_mod.Plan,
+    dt: mlx.mlx_dtype,
+    s: S,
+) !RopeTables {
+    if (positions.len < @as(usize, plan.full_rows) * 3) return error.TokenReductionShape;
+    const mid = try a.alloc(f64, @as(usize, plan.reduced_rows) * 3);
+    defer a.free(mid);
     for (0..plan.reduced_rows) |ri| {
-        const fr: c_int = @intCast(plan.pairs_first[ri]);
-        try cos_parts.append(a, try sliceRopeSeqRow(full.cos, fr, s));
-        try sin_parts.append(a, try sliceRopeSeqRow(full.sin, fr, s));
+        const f: usize = plan.pairs_first[ri];
+        const se: usize = plan.pairs_second[ri];
+        for (0..3) |ax| mid[ri * 3 + ax] = (positions[f * 3 + ax] + positions[se * 3 + ax]) * 0.5;
     }
-    const seq_ax: c_int = if (mlx.getShape(full.cos).len == 4) 1 else 0;
-    return .{
-        .cos = try concat(cos_parts.items, seq_ax, s),
-        .sin = try concat(sin_parts.items, seq_ax, s),
-    };
+    return ropeFromPositions(a, mid, plan.reduced_rows, inv_freq, dt, s);
 }
 
 /// Contiguous runs over `plan.reduced_rows` for `modGate` / `modScaleShift` after pairing.
@@ -3410,7 +3402,8 @@ pub const Model = struct {
                         const next = try buildRowModReduced(a, self.tr_plan.?, runs);
                         replaceOwnedRowMod(&row_mod, &fused, next);
                     }
-                    const next_rope = try buildReducedRope(a, rope, self.tr_plan.?, s);
+                    const lay = layout orelse return error.TokenReductionShape;
+                    const next_rope = try buildReducedRope(a, lay.position_ids, self.inv_freq, self.tr_plan.?, mlx.mlx_array_dtype(rope.cos), s);
                     if (paired_rope) |*r| r.deinit();
                     paired_rope = next_rope;
                     active_rope = paired_rope.?;
@@ -8832,7 +8825,13 @@ test "minimax h3: token reduction applies pending before restore" {
     var fused: ?FusedMod = .{ .row_mod = row_mod, .eps = eps };
     var full_rope = try seqRope(a, plan.full_rows);
     defer full_rope.deinit();
-    var paired: ?RopeTables = try buildReducedRope(a, full_rope, &plan, s);
+    const pos = try a.alloc(f64, plan.full_rows * 3);
+    defer a.free(pos);
+    @memset(pos, 0);
+    var inv_buf = [_]f32{1};
+    const inv = mlx.mlx_array_new_data(&inv_buf, &[_]c_int{1}, 1, .float32);
+    defer _ = mlx.mlx_array_free(inv);
+    var paired: ?RopeTables = try buildReducedRope(a, pos, inv, &plan, .float32, s);
     defer if (paired) |*r| r.deinit();
     var active = paired.?;
 
@@ -8907,16 +8906,15 @@ test "minimax h3: token reduction req7 metadata round-trips through restore" {
 
     var full_rope = try seqRope(a, plan.full_rows);
     defer full_rope.deinit();
-    var paired: ?RopeTables = try buildReducedRope(a, full_rope, &plan, s);
+    const pos = try a.alloc(f64, plan.full_rows * 3);
+    defer a.free(pos);
+    @memset(pos, 0);
+    var inv_buf = [_]f32{1};
+    const inv = mlx.mlx_array_new_data(&inv_buf, &[_]c_int{1}, 1, .float32);
+    defer _ = mlx.mlx_array_free(inv);
+    var paired: ?RopeTables = try buildReducedRope(a, pos, inv, &plan, .float32, s);
     defer if (paired) |*r| r.deinit();
-    const full_cos = try copyArrayF32(a, full_rope.cos, s);
-    defer a.free(full_cos);
-    const red_cos = try copyArrayF32(a, paired.?.cos, s);
-    defer a.free(red_cos);
-    try testing.expectEqual(@as(usize, plan.reduced_rows), red_cos.len);
-    for (0..plan.reduced_rows) |ri| {
-        try testing.expectApproxEqAbs(full_cos[plan.pairs_first[ri]], red_cos[ri], 1e-5);
-    }
+    try testing.expectEqual(plan.reduced_rows, ropeSeqLen(paired.?));
 
     const zeros = try a.alloc(f32, plan.full_rows);
     defer a.free(zeros);
@@ -8949,6 +8947,77 @@ test "minimax h3: token reduction req7 metadata round-trips through restore" {
     const back = try copyI32(a, row_mod, s);
     defer a.free(back);
     try testing.expectEqualSlices(i32, full_i, back);
+}
+
+test "minimax h3: token reduction reduced rope uses the pair midpoint" {
+    const a = testing.allocator;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const prefix: u32 = 2;
+    const spatial_w: u32 = 3;
+    var plan = (try tr_mod.planFromLayout(a, .{
+        .seq_len = prefix + spatial_w,
+        .video_target_start = prefix,
+        .video_rows = spatial_w,
+        .latent_t = 1,
+        .latent_h = 2,
+        .latent_w = spatial_w * 2,
+    })) orelse return error.TestExpectedError;
+    defer plan.deinit(a);
+    try testing.expectEqual(@as(u32, 4), plan.reduced_rows);
+
+    // Prefix rows stay put. The width-0/1 pair is not the even token (0): its
+    // midpoint is (1, 2, 1). The odd column is a singleton.
+    const pos = try a.alloc(f64, plan.full_rows * 3);
+    defer a.free(pos);
+    const src = [_][3]f64{
+        .{ 3, 5, 7 },
+        .{ 9, 1, 4 },
+        .{ 0, 0, 0 },
+        .{ 2, 4, 2 },
+        .{ 5, 6, 8 },
+    };
+    for (src, 0..) |p, i| {
+        pos[i * 3 + 0] = p[0];
+        pos[i * 3 + 1] = p[1];
+        pos[i * 3 + 2] = p[2];
+    }
+    var inv_buf: [16]f32 = undefined;
+    for (&inv_buf, 0..) |*v, f| v.* = @floatFromInt(f + 1);
+    const inv = mlx.mlx_array_new_data(&inv_buf, &[_]c_int{16}, 1, .float32);
+    defer _ = mlx.mlx_array_free(inv);
+    var rope = try buildReducedRope(a, pos, inv, &plan, .float32, s);
+    defer rope.deinit();
+    const shp = mlx.getShape(rope.cos);
+    try testing.expectEqual(@as(usize, 4), shp.len);
+    try testing.expectEqual(@as(c_int, 1), shp[0]);
+    try testing.expectEqual(@as(c_int, 4), shp[1]);
+    try testing.expectEqual(@as(c_int, 1), shp[2]);
+    try testing.expectEqual(@as(c_int, 48), shp[3]);
+
+    const got_c = try copyArrayF32(a, rope.cos, s);
+    defer a.free(got_c);
+    const got_s = try copyArrayF32(a, rope.sin, s);
+    defer a.free(got_s);
+    const expect_mid = [_][3]f64{
+        .{ 3, 5, 7 },
+        .{ 9, 1, 4 },
+        .{ 1, 2, 1 },
+        .{ 5, 6, 8 },
+    };
+    for (expect_mid, 0..) |mid, ri| {
+        for (0..3) |ax| {
+            for (0..16) |f| {
+                const ang: f32 = @as(f32, @floatCast(mid[ax])) * @as(f32, @floatFromInt(f + 1));
+                const i = ri * 48 + ax * 16 + f;
+                try testing.expectApproxEqAbs(@cos(ang), got_c[i], 1e-5);
+                try testing.expectApproxEqAbs(@sin(ang), got_s[i], 1e-5);
+            }
+        }
+    }
+    // The even-token rule would have returned cos(0), sin(0) for this pair.
+    try testing.expectApproxEqAbs(@as(f32, @cos(1.0)), got_c[2 * 48 + 2 * 16], 1e-5);
+    try testing.expect(got_c[2 * 48 + 2 * 16] != 1);
 }
 
 test "minimax h3: timestep plan assigns modulation rows" {
