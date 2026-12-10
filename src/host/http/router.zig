@@ -180,6 +180,17 @@ pub fn payloadTooLargeMessage(buf: []u8, got: usize, cap: usize) []const u8 {
     }) catch "Request body too large";
 }
 
+/// `/health`'s payload. A compile-time literal so a probe allocates nothing, and a
+/// capability list only: `/health` answers above model resolution, so every flag
+/// but `latent_upscale` claims what the BINARY serves, not what the loaded pack
+/// can (a pack that cannot serve a flag refuses that request by name).
+pub fn healthBody(upscale_weights_present: bool) []const u8 {
+    return if (upscale_weights_present)
+        "{\"status\":\"ok\",\"latent_suffix\":true,\"ref_latent_out\":true,\"ref_pins\":true,\"latent_refine\":true,\"refine_pins\":true,\"refine_refs\":true,\"latent_upscale_only\":true,\"latent_upscale\":true,\"encode_only\":true,\"edit_mask\":true,\"audio_only\":true,\"late_pin\":true,\"pin_output_flag\":true,\"pin_noise\":true}"
+    else
+        "{\"status\":\"ok\",\"latent_suffix\":true,\"ref_latent_out\":true,\"ref_pins\":true,\"latent_refine\":true,\"refine_pins\":true,\"refine_refs\":true,\"latent_upscale_only\":true,\"latent_upscale\":false,\"encode_only\":true,\"edit_mask\":true,\"audio_only\":true,\"late_pin\":true,\"pin_output_flag\":true,\"pin_noise\":true}";
+}
+
 pub fn handleConnection(
     allocator: std.mem.Allocator,
     stream: *Conn,
@@ -284,11 +295,7 @@ pub fn handleConnection(
         // Pin/sidecar capability flags (binary, not pack): h3cli refuses a
         // server whose /health omits `latent_suffix`.
         const up = @import("../../plugins/minimax_h3/upscaler.zig");
-        const health = if (up.weightsPresent(null))
-            "{\"status\":\"ok\",\"latent_suffix\":true,\"ref_latent_out\":true,\"ref_pins\":true,\"latent_refine\":true,\"refine_pins\":true,\"refine_refs\":true,\"latent_upscale_only\":true,\"latent_upscale\":true,\"encode_only\":true,\"edit_mask\":true,\"audio_only\":true,\"late_pin\":true,\"pin_output_flag\":true,\"pin_noise\":true}"
-        else
-            "{\"status\":\"ok\",\"latent_suffix\":true,\"ref_latent_out\":true,\"ref_pins\":true,\"latent_refine\":true,\"refine_pins\":true,\"refine_refs\":true,\"latent_upscale_only\":true,\"latent_upscale\":false,\"encode_only\":true,\"edit_mask\":true,\"audio_only\":true,\"late_pin\":true,\"pin_output_flag\":true,\"pin_noise\":true}";
-        try sendResponse(stream, "200 OK", "application/json", health);
+        try sendResponse(stream, "200 OK", "application/json", healthBody(up.weightsPresent(null)));
         return;
     }
     // The console. It belongs here, above resolution, for the same reason
