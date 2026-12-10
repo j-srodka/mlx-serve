@@ -131,10 +131,10 @@ pub fn oddVideoTokenColumns(width: u32) bool {
     return (width / 32) % 2 == 1;
 }
 
-/// Restore timing: early restore before block 40 when step < 10.
+/// Restore before block 40 for the first ceil(steps/2) steps, then before block 30.
 pub fn restoreBlockIndex(step: u32, steps: u32) u32 {
-    _ = steps;
-    return if (step < 10) 40 else 30;
+    const deep_steps = steps / 2 + steps % 2;
+    return if (step < deep_steps) 40 else 30;
 }
 
 pub fn poolSources(video_target_start: u32, spatial_width: u32, reduced_row: u32) struct { first: u32, second: u32 } {
@@ -304,9 +304,31 @@ test "token reduction odd width columns" {
     try testing.expect(!oddVideoTokenColumns(512));
 }
 
-test "token reduction restore block index" {
-    try testing.expectEqual(@as(u32, 40), restoreBlockIndex(3, 6));
-    try testing.expectEqual(@as(u32, 30), restoreBlockIndex(10, 30));
+test "token reduction restore block index splits even and odd schedules" {
+    const cases = [_]struct { steps: u32, deep: u32 }{
+        .{ .steps = 1, .deep = 1 },
+        .{ .steps = 2, .deep = 1 },
+        .{ .steps = 3, .deep = 2 },
+        .{ .steps = 6, .deep = 3 },
+        .{ .steps = 7, .deep = 4 },
+        .{ .steps = 8, .deep = 4 },
+        .{ .steps = 21, .deep = 11 },
+        .{ .steps = 30, .deep = 15 },
+        .{ .steps = 100, .deep = 50 },
+    };
+    for (cases) |case| {
+        for (0..case.steps) |step| {
+            const expected: u32 = if (step < case.deep) 40 else 30;
+            try testing.expectEqual(expected, restoreBlockIndex(@intCast(step), case.steps));
+        }
+    }
+}
+
+test "token reduction restore block index preserves h3c at twenty steps" {
+    for (0..20) |step| {
+        const expected: u32 = if (step < 10) 40 else 30;
+        try testing.expectEqual(expected, restoreBlockIndex(@intCast(step), 20));
+    }
 }
 
 test "token reduction plan even width halves video rows" {
