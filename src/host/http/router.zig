@@ -826,6 +826,18 @@ test "routeExists answers endpoint existence without consulting the model" {
     try std.testing.expect(!routeExists(""));
 }
 
+test "/health advertises the DiT streaming and token reduction flags" {
+    // Both are H3 body flags this binary serves; a pack that cannot take one refuses it by name.
+    // A client that probes before sending one reads an omitted flag as a server without the feature.
+    for ([_]bool{ true, false }) |upscale_present| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, healthBody(upscale_present), .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try std.testing.expectEqual(true, obj.get("dit_streaming").?.bool);
+        try std.testing.expectEqual(true, obj.get("token_reduction").?.bool);
+    }
+}
+
 test "the index page documents every endpoint the server serves (drift guard)" {
     // The API reference is static data in app-web (`apiReference`); a route
     // added here and not there is missing from the built page. The finer check
