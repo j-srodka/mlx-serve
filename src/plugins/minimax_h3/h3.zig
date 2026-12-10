@@ -2191,7 +2191,7 @@ fn gateNormMod(h: *mlx.mlx_array, pend: *?PendingGate, w: mlx.mlx_array, shift: 
 
 // ── Timestep rows ───────────────────────────────────────────────────────────
 
-pub const MAX_UNIQUE_T = 4;
+pub const MAX_UNIQUE_T = geometry.MAX_UNIQUE_T;
 
 /// The distinct timesteps a forward needs, and the per-run modulation rows.
 ///
@@ -5230,7 +5230,7 @@ pub const MaskHold = enum {
 
 /// Re-voice: hold the init picture, denoise audio on a fixed 9-step schedule (`/health`).
 pub const audio_only_supported = true;
-pub const AUDIO_ONLY_STEPS: u32 = 9;
+pub const AUDIO_ONLY_STEPS = geometry.AUDIO_ONLY_STEPS;
 
 pub const AudioHoldRange = struct {
     start: u32,

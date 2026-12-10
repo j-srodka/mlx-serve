@@ -5,6 +5,8 @@ const std = @import("std");
 const env = @import("../../env.zig");
 
 pub const FPS: u32 = 24;
+pub const AUDIO_ONLY_STEPS: u32 = 9;
+pub const MAX_UNIQUE_T = 4;
 pub const AUDIO_LATENT_FPS: u32 = 40;
 /// Spatial compression: VAE 16x, then the DiT's 2x2 patch → 32x effective.
 pub const VAE_SPATIAL: u32 = 16;

@@ -20,7 +20,6 @@ const upscaler = @import("upscaler.zig");
 const vsa = @import("vsa.zig");
 const h3_refmod = @import("../../h3_refmod.zig");
 const dit_stream_mod = @import("dit_stream.zig");
-const te_stream = @import("te_stream.zig");
 const admission_mod = @import("admission.zig");
 const tr_mod = @import("token_reduction.zig");
 const model_mod = @import("../../sdk/weights/load.zig");
@@ -900,6 +899,7 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     if (dit_streaming) _ = e.resident.release();
     const mem = memNow(req);
     const plan = if (dit_streaming) null else residentFor(e, dir, activations, mem);
+    var streamed_estimate: ?config.stream_budget.Estimate = null;
     if (plan == null) {
         const up_ws = if (has_latent_upscale) upscaler.workingSetBytes(0, height / h3.VAE_SPATIAL, width / h3.VAE_SPATIAL, shape.latent_t) else 0;
         const skip_bill = abi.skipMemPreflight(req.machine orelse &abi.Machine{});
@@ -927,33 +927,20 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
             defer dit_h.deinit();
             if (dit_stream_mod.refuseUnsupportedPack(gpa, &dit_h, e.geometry.dit.num_layers, e.vsa != null, two_time != null)) |why|
                 return Verdict.named(.unsupported, why);
-            // Use the published bill only when it covers the actual header-derived passes.
-            const reserve = config.streamingReserveBytes(
-                dir.fileBytes("text_encoder.safetensors"),
-                config.ditFileBytes(dir, &e.machine),
-                dir.fileBytes("video_vae.safetensors"),
-                dir.fileBytes("audio_vae.safetensors"),
-                lora_bytes,
-                rows,
-                bcast_row,
-                up_ws,
-            );
-            const header_peak = admission_mod.stagedPeakBytes(
-                gpa,
-                dit_path,
-                e.geometry.dit.num_layers,
-                @intCast(rows),
-                width,
-                height,
-                shape.frame_count,
-                &te_h,
-                dir.fileBytes("video_vae.safetensors"),
-                dir.fileBytes("audio_vae.safetensors"),
-                lora_bytes,
-                bcast_row,
-                te_stream.nonLayerBytes(&te_h),
-            ) catch return job.failure(error.OutOfMemory, "admission failed");
-            admission_mod.checkReserve(header_peak, up_ws, reserve) catch
+            streamed_estimate = config.streamingBudget(dir, .{
+                .num_layers = e.geometry.dit.num_layers,
+                .hidden_size = e.geometry.dit.hidden_size,
+                .steps = if (refine_sigmas) |rs| @max(steps, @as(u32, @intCast(rs.len - 1))) else steps,
+                .rows = rows,
+                .width = width,
+                .height = height,
+                .frames = shape.frame_count,
+                .lora_bytes = lora_bytes,
+                .bcast_row_bytes = bcast_row,
+                .auxiliary_bytes = up_ws,
+            }) catch return Verdict.named(.unsupported, "streamed checkpoint headers could not be priced");
+            const reserve = config.billRequest(dir, &e.machine, req.body);
+            admission_mod.checkReserve(streamed_estimate.?.peak_bytes, up_ws, reserve) catch
                 return Verdict.named(.unsupported, "the canvas exceeds the streamed scheduler reserve: use a smaller canvas or fewer frames");
             const peak = reserve;
             const avail_s = config.availBytes(mem.host_avail, mem.gpu_limit, mem.gpu_active);
@@ -1168,36 +1155,7 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     }
 
     if (dit_streaming) {
-        var te_h = dit_stream_mod.scanHeader(gpa, paths.text_encoder) catch return bad("text_encoder header unreadable");
-        defer te_h.deinit();
-        var lora_bytes: u64 = 0;
-        if (turbo) lora_bytes += dir.fileBytes("turbo_lora.safetensors");
-        for (e.lora_paths[0..e.lora_n]) |lp| {
-            const f = std.Io.Dir.openFileAbsolute(io, lp, .{}) catch continue;
-            const st = f.stat(io) catch {
-                f.close(io);
-                continue;
-            };
-            f.close(io);
-            lora_bytes += st.size;
-        }
-        const rep = admission_mod.admit(
-            gpa,
-            paths.dit,
-            e.geometry.dit.num_layers,
-            @intCast(rows),
-            width,
-            height,
-            shape.frame_count,
-            &te_h,
-            dir.fileBytes("video_vae.safetensors"),
-            dir.fileBytes("audio_vae.safetensors"),
-            lora_bytes,
-            bcast_row,
-            te_stream.nonLayerBytes(&te_h),
-            mem.host_avail,
-            mem.total,
-        ) catch return job.failure(error.OutOfMemory, "admission failed");
+        const rep = admission_mod.admit(streamed_estimate.?, mem.host_avail, mem.total);
         if (admission_only) {
             const body = admission_mod.formatJson(gpa, rep) catch return Verdict.refuse(.busy, "out of memory");
             gpa.free(e.result);

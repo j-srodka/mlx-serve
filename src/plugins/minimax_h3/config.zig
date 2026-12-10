@@ -8,6 +8,7 @@ const sdk = @import("../../sdk/root.zig");
 const pack_bytes = @import("../../sdk/media/pack_bytes.zig");
 const config_fields = @import("../../sdk/media/config_fields.zig");
 const h3 = @import("geometry.zig");
+pub const stream_budget = @import("stream_budget.zig");
 
 pub const plugin = @import("../../sdk/plugin.zig").Plugin{
     .name = "minimax_h3",
@@ -170,15 +171,6 @@ pub fn ditFileBytes(dir: *const abi.PackDir, m: *const abi.Machine) u64 {
     return pack_bytes.ditBytes(dir, m.w8a8 and !m.ane_video);
 }
 
-/// Load peak when DiT/TE stream (`MLX_SERVE_H3_RESIDENT=0`): one TE layer, non-block DiT + 3 slots, full VAEs.
-pub fn streamedLoadPeakBytes(te: u64, dit_file: u64, video_vae: u64, audio_vae: u64, lora: u64) u64 {
-    const gib: u64 = 1024 * 1024 * 1024;
-    const te_layer = te / 40 + (3 * gib / 10);
-    const slot = dit_file / 50;
-    const dit = dit_file / 8 + 3 * slot + lora;
-    return peakBytes(te_layer, dit, video_vae, audio_vae);
-}
-
 /// The staged plan's peak; the Turbo LoRA (when shipped) rides the DiT term at full size.
 pub fn billLoad(dir: *const abi.PackDir, m: *const abi.Machine) callconv(.c) u64 {
     const te = dir.fileBytes("text_encoder.safetensors");
@@ -242,26 +234,16 @@ fn upscaleWorkingSet(lat_h: u32, lat_w: u32, latent_t: u32) u64 {
     return w + feat * 6;
 }
 
-/// Streamed scheduler reserve. `activationBytes` already includes `rows * bcast_row`.
-pub fn streamingReserveBytes(
-    te: u64,
-    dit_file: u64,
-    video_vae: u64,
-    audio_vae: u64,
-    lora_bytes: u64,
-    rows: u64,
-    bcast_row: u64,
-    upscale_bytes: u64,
-) u64 {
-    const stream_load = streamedLoadPeakBytes(te, dit_file, video_vae, audio_vae, lora_bytes);
-    const act = activationBytes(rows, bcast_row);
-    const slot_est = if (dit_file > 0) 6 * (dit_file / 50) else 0;
-    return stream_load + act + slot_est + upscale_bytes;
+/// The scheduler and inference thread use the same header-derived phase calculation.
+pub fn streamingBudget(dir: *const abi.PackDir, request: stream_budget.Request) !stream_budget.Estimate {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    return stream_budget.fromPack(arena.allocator(), dir, request);
 }
 
 /// Scheduler reserve. Legacy bodies reserve nothing (the step refuses a canvas that does not fit).
 /// `dit_streaming` reserves the streamed preflight, plus the fast recipe's broadcast cache.
-pub fn billRequest(dir: *const abi.PackDir, m: *const abi.Machine, body: abi.Str) callconv(.c) u64 {
+pub fn billRequest(dir: *const abi.PackDir, _: *const abi.Machine, body: abi.Str) callconv(.c) u64 {
     if (body.len == 0) return 0;
     var cfg_buf: [1 << 20]u8 = undefined;
     var why: abi.Verdict = .{};
@@ -286,15 +268,17 @@ pub fn billRequest(dir: *const abi.PackDir, m: *const abi.Machine, body: abi.Str
     // References, ref audio, and ref-mod files are refused by the step: their
     // own geometry is not knowable from this body, so they are not priced here.
     const rows = requestRows(width, height, shape.frame_count, bodyKeyframeCount(o));
-    const te = dir.fileBytes("text_encoder.safetensors");
-    const dit_file = ditFileBytes(dir, m);
+    var steps = std.math.clamp(bodyU32(o, "steps", if (turbo) 4 else 30), 1, 100);
+    if (o.get("refine_sigmas")) |v| {
+        if (v == .array and v.array.items.len > 1) steps = @max(steps, @as(u32, @intCast(v.array.items.len - 1)));
+    }
+    if (bodyFlag(o, "audio_only")) steps = @max(steps, h3.AUDIO_ONLY_STEPS);
     var lora = dir.fileBytes("turbo_lora.safetensors");
     if (!turbo) lora = 0;
     lora += bodyLoraBytes(o);
-    const vv = dir.fileBytes("video_vae.safetensors");
-    const av = dir.fileBytes("audio_vae.safetensors");
     const up = if (o.get("latent_upscale") != null) upscaleWorkingSet(height / h3.VAE_SPATIAL, width / h3.VAE_SPATIAL, shape.latent_t) else 0;
-    return streamingReserveBytes(te, dit_file, vv, av, lora, rows, bcast_row, up);
+    const estimate = streamingBudget(dir, .{ .num_layers = g.dit.num_layers, .hidden_size = g.dit.hidden_size, .steps = steps, .rows = rows, .width = width, .height = height, .frames = shape.frame_count, .lora_bytes = lora, .bcast_row_bytes = bcast_row, .auxiliary_bytes = up }) catch return std.math.maxInt(u64);
+    return estimate.reserve_bytes;
 }
 
 test "billRequest: dit_streaming fast bills the broadcast cache above turbo" {
@@ -311,8 +295,14 @@ test "billRequest: dit_streaming fast bills the broadcast cache above turbo" {
             len.* = src.len;
             return .ok;
         }
-        fn header(_: ?*anyopaque, _: abi.Str, _: [*]u8, _: usize, _: *usize) callconv(.c) abi.Verdict {
-            return abi.Verdict.refuse(.failed, "no header");
+        fn header(_: ?*anyopaque, rel: abi.Str, buf: [*]u8, cap: usize, len: *usize) callconv(.c) abi.Verdict {
+            const src = if (std.mem.eql(u8, rel.slice(), "text_encoder.safetensors")) "{}" else
+                \\{"blocks.0.attn.qkv_proj.weight":{"data_offsets":[0,2147483648]},"blocks.1.attn.qkv_proj.weight":{"data_offsets":[2147483648,4294967296]},"blocks.2.attn.qkv_proj.weight":{"data_offsets":[4294967296,6442450944]}}
+            ;
+            if (src.len > cap) return .refuse(.too_large, "header");
+            @memcpy(buf[0..src.len], src);
+            len.* = src.len;
+            return .ok;
         }
         fn list(_: ?*anyopaque, rel: abi.Str, buf: [*]u8, cap: usize, len: *usize) callconv(.c) abi.Verdict {
             if (rel.slice().len != 0) return abi.Verdict.refuse(.failed, "no folder");
@@ -372,9 +362,8 @@ test "billRequest: dit_streaming fast bills the broadcast cache above turbo" {
     const bcast: u64 = if (speed.bcast_k > 0) @as(u64, g.dit.num_layers) * g.dit.hidden_size * 2 else 0;
     const shape = h3.temporalShape(56);
     const rows = requestRows(864, 480, shape.frame_count, 0);
-    const preflight = streamingReserveBytes(20 << 30, ditFileBytes(&dir, &machine), 4 << 30, 1 << 30, 0, rows, bcast, 0);
-    try std.testing.expect(fast >= preflight);
-    try std.testing.expectEqual(preflight, fast);
+    const preflight = try streamingBudget(&dir, .{ .num_layers = g.dit.num_layers, .hidden_size = g.dit.hidden_size, .rows = rows, .width = 864, .height = 480, .frames = shape.frame_count, .bcast_row_bytes = bcast });
+    try std.testing.expectEqual(preflight.reserve_bytes, fast);
     const fractional = billRequest(&dir, &machine, abi.Str.of(
         \\{"dit_streaming":true,"fast":true,"width":864.5,"height":480,"num_frames":56}
     ));
@@ -387,21 +376,14 @@ test "billRequest: dit_streaming fast bills the broadcast cache above turbo" {
     try std.testing.expect(fractional != fast);
     try std.testing.expectEqual(fractional, huge);
     try std.testing.expect(clamped != fast);
-    const once = streamingReserveBytes(1, 1, 1, 1, 0, 10, 4, 0);
-    const act = activationBytes(10, 4);
-    // dit_file 1 has no slot estimate, so a second `rows * bcast_row` would show up here.
-    try std.testing.expectEqual(streamedLoadPeakBytes(1, 1, 1, 1, 0) + act, once);
 }
 
-test "billRequest: dit_streaming bills above load; resident kill switch alone does not" {
-    const GB: u64 = 1024 * 1024 * 1024;
-    const te: u64 = 20 * GB;
-    const dit: u64 = 30 * GB;
-    const vae: u64 = 5 * GB;
-    const stream_load = streamedLoadPeakBytes(te, dit, vae, GB, 0);
-    const load_resident = peakBytes(te, ditResidentBytes(dit, true), vae, GB);
-    try std.testing.expect(stream_load < load_resident);
-    try std.testing.expectEqual(load_resident, peakBytes(te, ditResidentBytes(dit, true), vae, GB));
+test "billRequest: unreadable streamed headers never publish an unpriced reserve" {
+    const fixture = @import("../../sdk/testing/fixture.zig");
+    const mem: fixture.MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = "{}" }} };
+    const dir = mem.packDir();
+    const machine: abi.Machine = .{};
+    try std.testing.expectEqual(std.math.maxInt(u64), billRequest(&dir, &machine, .of("{\"dit_streaming\":true}")));
 }
 
 test "h3 staged-residency peak bills the BIGGEST stage, never a sum of disjoint ones" {
@@ -438,15 +420,13 @@ test "h3 staged-residency peak bills the BIGGEST stage, never a sum of disjoint 
     try std.testing.expectEqual(te4, peakBytes(te4, ditResidentBytes(18_698_813_290, true) + 779_849_816, 5_207_808_496, 605_254_808));
 }
 
-test "streamedLoadPeakBytes: under full TE staged peak and under 12 GB for 8-bit sizes" {
-    const GB: u64 = 1024 * 1024 * 1024;
-    const te: u64 = 26 * GB;
-    const dit: u64 = 18 * GB;
-    const resident = peakBytes(te, ditResidentBytes(dit, true), 5 * GB, 1 * GB);
-    const streamed = streamedLoadPeakBytes(te, dit, 5 * GB, 1 * GB, 0);
-    try std.testing.expect(streamed < resident);
-    try std.testing.expect(streamed < 12 * GB);
-    try std.testing.expect(streamed > 2 * GB);
+test "streamingBudget: phase peak below full TE staged peak for 8-bit sizes" {
+    const GB: u64 = 1 << 30;
+    const f: stream_budget.Footprint = .{ .non_block_bytes = 14777059904, .adaln_bytes = 13858876416, .max_adaln_bytes = 276562944, .streamed_blocks = 50, .block_stream_bytes = 409436160, .te_layer_bytes = 518083072, .te_embed_bytes = 1555824640, .video_vae_bytes = 5207808496, .audio_vae_bytes = 605254808 };
+    const e = try stream_budget.estimate(f, .{ .rows = 7071, .width = 864, .height = 480, .frames = 56, .steps = 6, .lora_bytes = 779849816 });
+    try std.testing.expect(e.peak_bytes < peakBytes(26 * GB, ditResidentBytes(18 * GB, true), 5 * GB, GB));
+    try std.testing.expect(e.peak_bytes < 12 * GB);
+    try std.testing.expect(e.peak_bytes > 2 * GB);
 }
 
 test "h3 request rows: latent frames on the 32-pixel grid, stereo audio, one frame of rows per keyframe" {
