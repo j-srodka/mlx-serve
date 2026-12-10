@@ -249,6 +249,119 @@ test "admission: formatJson is valid JSON members inside a complete envelope" {
     try std.testing.expect(parsed.value == .object);
 }
 
+const RealBudgetFixture = struct {
+    // Byte totals from the shipped 8-bit headers; aggregate tensors keep this fixture small.
+    dit: []const u8,
+    te: []const u8 = "{\"model.layers.0.weight\":{\"dtype\":\"BF16\",\"shape\":[259041536,1],\"data_offsets\":[0,518083072]},\"model.embed_tokens.weight\":{\"dtype\":\"BF16\",\"shape\":[777912320,1],\"data_offsets\":[518083072,2073907712]}}",
+
+    fn tensor(a: std.mem.Allocator, out: *std.ArrayList(u8), key: []const u8, nbytes: u64, offset: *u64) !void {
+        const entry = try std.fmt.allocPrint(a, "\"{s}\":{{\"dtype\":\"BF16\",\"shape\":[{d},1],\"data_offsets\":[{d},{d}]}},", .{ key, nbytes / 2, offset.*, offset.* + nbytes });
+        defer a.free(entry);
+        try out.appendSlice(a, entry);
+        offset.* += nbytes;
+    }
+
+    fn init(a: std.mem.Allocator) !RealBudgetFixture {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(a);
+        try out.appendSlice(a, "{");
+        var offset: u64 = 0;
+        for (0..50) |i| {
+            const stream_key = try std.fmt.allocPrint(a, "blocks.{d}.attn.qkv_proj.weight", .{i});
+            defer a.free(stream_key);
+            try tensor(a, &out, stream_key, 409436160, &offset);
+            const adaln_key = try std.fmt.allocPrint(a, "blocks.{d}.adaln_proj.linear.weight", .{i});
+            defer a.free(adaln_key);
+            try tensor(a, &out, adaln_key, 276562944, &offset);
+        }
+        try tensor(a, &out, "final_layer.adaln_proj.linear.weight", 30729216, &offset);
+        try tensor(a, &out, "token_refiner.weight", 918183488, &offset);
+        out.items[out.items.len - 1] = '}';
+        return .{ .dit = try out.toOwnedSlice(a) };
+    }
+
+    fn exists(_: ?*anyopaque, _: @import("../../abi/media.zig").Str) callconv(.c) bool {
+        return true;
+    }
+    fn read(_: ?*anyopaque, _: @import("../../abi/media.zig").Str, buf: [*]u8, cap: usize, len: *usize) callconv(.c) @import("../../abi/media.zig").Verdict {
+        if (cap < 2) return .refuse(.too_large, "config");
+        @memcpy(buf[0..2], "{}");
+        len.* = 2;
+        return .ok;
+    }
+    fn header(ctx: ?*anyopaque, rel: @import("../../abi/media.zig").Str, buf: [*]u8, cap: usize, len: *usize) callconv(.c) @import("../../abi/media.zig").Verdict {
+        const self: *const RealBudgetFixture = @ptrCast(@alignCast(ctx.?));
+        const src = if (std.mem.eql(u8, rel.slice(), "transformer.safetensors")) self.dit else self.te;
+        if (src.len > cap) return .refuse(.too_large, "header");
+        @memcpy(buf[0..src.len], src);
+        len.* = src.len;
+        return .ok;
+    }
+    fn list(_: ?*anyopaque, _: @import("../../abi/media.zig").Str, buf: [*]u8, cap: usize, len: *usize) callconv(.c) @import("../../abi/media.zig").Verdict {
+        const names = "transformer.safetensors\x00";
+        if (names.len > cap) return .refuse(.too_large, "list");
+        @memcpy(buf[0..names.len], names);
+        len.* = names.len;
+        return .ok;
+    }
+    fn bytes(_: ?*anyopaque, rel: @import("../../abi/media.zig").Str) callconv(.c) u64 {
+        const name = rel.slice();
+        if (std.mem.eql(u8, name, "transformer.safetensors")) return 35248980471;
+        if (std.mem.eql(u8, name, "text_encoder.safetensors")) return 28222741760;
+        if (std.mem.eql(u8, name, "video_vae.safetensors")) return 5207808496;
+        if (std.mem.eql(u8, name, "audio_vae.safetensors")) return 605254808;
+        return 0;
+    }
+    fn dir(self: *RealBudgetFixture) @import("../../abi/media.zig").PackDir {
+        return .{ .ctx = self, .exists = exists, .read = read, .safetensors_header = header, .list = list, .file_bytes = bytes };
+    }
+};
+
+fn realReserveRegression(lora_bytes: u64, steps: u32) !void {
+    const a = std.testing.allocator;
+    const config = @import("config.zig");
+    var fixture = try RealBudgetFixture.init(a);
+    defer a.free(fixture.dit);
+    const dir = fixture.dir();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "dit.safetensors", .{});
+    var prefix: [8]u8 = undefined;
+    std.mem.writeInt(u64, &prefix, fixture.dit.len, .little);
+    try file.writePositionalAll(std.testing.io, &prefix, 0);
+    try file.writePositionalAll(std.testing.io, fixture.dit, 8);
+    try file.setLength(std.testing.io, RealBudgetFixture.bytes(null, .of("transformer.safetensors")));
+    file.close(std.testing.io);
+    var lf = try tmp.dir.createFile(std.testing.io, "lora.safetensors", .{});
+    try lf.setLength(std.testing.io, lora_bytes);
+    lf.close(std.testing.io);
+    var pathbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(std.testing.io, &pathbuf);
+    const path = try std.fmt.allocPrint(a, "{s}/dit.safetensors", .{pathbuf[0..len]});
+    defer a.free(path);
+    const body = try std.fmt.allocPrint(a, "{{\"dit_streaming\":true,\"fast\":false,\"width\":864,\"height\":480,\"num_frames\":56,\"steps\":{d},\"lora_paths\":[\"{s}/lora.safetensors\"]}}", .{ steps, pathbuf[0..len] });
+    defer a.free(body);
+    const machine: @import("../../abi/media.zig").Machine = .{};
+    const reserved = config.billRequest(&dir, &machine, .of(body));
+    var te: dit_stream.Index = .{ .arena = std.heap.ArenaAllocator.init(a), .tensors = .empty };
+    defer te.deinit();
+    try te.tensors.put(te.arena.allocator(), "model.layers.0.weight", .{ .shape = .{ 259041536, 1 }, .dtype = .bf16, .offset = 0, .nbytes = 518083072 });
+    const rows: u32 = @intCast(config.requestRows(864, 480, 56, 0));
+    const peak = try stagedPeakBytes(a, path, 50, rows, 864, 480, 56, &te, 5207808496, 605254808, lora_bytes, 0, 1555824640);
+    try checkReserve(peak, 0, reserved);
+    try std.testing.expect(peak < 12 * gib);
+    const report = try admit(a, path, 50, rows, 864, 480, 56, &te, 5207808496, 605254808, lora_bytes, 0, 1555824640, 32 * gib, 48 * gib);
+    try std.testing.expectEqual(Verdict.ok, report.verdict);
+}
+
+test "admission: real 8-bit request 11 is covered by its published reserve" {
+    try realReserveRegression(779849816, 6);
+}
+
+test "admission: real 8-bit Turbo 8 v1.1 is covered by its published reserve" {
+    try realReserveRegression(1956193000, 8);
+}
+
 test "admission: formatJson includes verdict and peak_pass" {
     const a = std.testing.allocator;
     const body = try formatJson(a, .{
