@@ -101,7 +101,7 @@ test "verify shared projection preserves solo qmv values across request widths, 
                 try testing.expect((try verifySharedProjection(s, x, w, sc, bi, lengths[0..count])) == null);
                 continue;
             }
-            const grouped = (try verifySharedProjection(s, x, w, sc, bi, lengths[0..count])) orelse return error.SkipZigTest;
+            const grouped = (try verifySharedProjection(s, x, w, sc, bi, lengths[0..count])) orelse return error.SharedProjectionDeclined;
             defer _ = mlx.mlx_array_free(grouped);
             var offset: c_int = 0;
             for (lengths[0..count]) |width| {
@@ -164,7 +164,7 @@ test "verify GDN projections preserve solo qmv values across request widths" {
                 try testing.expect((try verifyGdnProjection(s, x, w, sc, bi, lengths[0..count])) == null);
                 continue;
             }
-            const grouped = (try verifyGdnProjection(s, x, w, sc, bi, lengths[0..count])) orelse return error.SkipZigTest;
+            const grouped = (try verifyGdnProjection(s, x, w, sc, bi, lengths[0..count])) orelse return error.GdnProjectionDeclined;
             defer _ = mlx.mlx_array_free(grouped);
             var offset: c_int = 0;
             for (lengths[0..count]) |width| {
@@ -227,7 +227,7 @@ test "verify attention projections preserve solo qmv values across request width
                 try testing.expect((try verifyAttnProjection(s, x, w, sc, bi, lengths[0..count])) == null);
                 continue;
             }
-            const grouped = (try verifyAttnProjection(s, x, w, sc, bi, lengths[0..count])) orelse return error.SkipZigTest;
+            const grouped = (try verifyAttnProjection(s, x, w, sc, bi, lengths[0..count])) orelse return error.AttnProjectionDeclined;
             defer _ = mlx.mlx_array_free(grouped);
             var offset: c_int = 0;
             for (lengths[0..count]) |width| {
@@ -375,7 +375,7 @@ test "the wide dense verify tile preserves the stock QMV reduction" {
             const reference = try soloChunks(x, w, sc, bi, m, k, s);
             defer _ = mlx.mlx_array_free(reference);
             for ([_]c_int{ 4, 6, 8, 12 }) |nv| {
-                const got = (try verifyWideProjection(s, x, w, sc, bi, nv)) orelse return error.SkipZigTest;
+                const got = (try verifyWideProjection(s, x, w, sc, bi, nv)) orelse return error.WideTileDeclined;
                 defer _ = mlx.mlx_array_free(got);
                 try testing.expect(try qsaArraysAllEqual(reference, got, s));
             }

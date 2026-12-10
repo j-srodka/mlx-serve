@@ -41,7 +41,13 @@ pub fn stagedPeakBytes(
 ) !u64 {
     const passes = try computePasses(a, dit_path, num_layers, rows, width, height, frames, te_header, vae_file_bytes, audio_vae_bytes, lora_bytes, bcast_row_bytes, te_embed_bytes);
     const peak_gib = @max(passes.encode_gib, @max(passes.denoise_gib, passes.decode_gib));
-    return @intFromFloat(peak_gib * @as(f64, @floatFromInt(gib)));
+    return @intFromFloat(@ceil(peak_gib * @as(f64, @floatFromInt(gib))));
+}
+
+/// Header-derived passes and auxiliary work must fit inside the scheduler's published reserve.
+pub fn checkReserve(peak_bytes: u64, auxiliary_bytes: u64, reserved_bytes: u64) !void {
+    if (peak_bytes > reserved_bytes or auxiliary_bytes > reserved_bytes - peak_bytes)
+        return error.StreamingReserveExceeded;
 }
 
 const Passes = struct {
@@ -168,6 +174,45 @@ pub fn formatJson(a: std.mem.Allocator, r: Report) ![]u8 {
         r.mac_can_give_gib,
         r.message,
     });
+}
+
+test "admission: actual passes must fit the scheduler reserve including auxiliary memory" {
+    const a = std.testing.allocator;
+    const config = @import("config.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const header =
+        \\{"blocks.0.norm1.weight":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}}
+    ;
+    var body: [8 + header.len + 2]u8 = @splat(0);
+    std.mem.writeInt(u64, body[0..8], header.len, .little);
+    @memcpy(body[8 .. 8 + header.len], header);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "dit.safetensors", .data = &body });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(std.testing.io, &buf);
+    const path = try std.fmt.allocPrint(a, "{s}/dit.safetensors", .{buf[0..len]});
+    defer a.free(path);
+    var te: dit_stream.Index = .{ .arena = std.heap.ArenaAllocator.init(a), .tensors = .empty };
+    defer te.deinit();
+
+    const rows: u32 = @intCast(config.requestRows(2048, 2048, 5, 0));
+    try std.testing.expectEqual(@as(u32, 8208), rows);
+    const reserve = config.streamingReserveBytes(20 * gib, 30 * gib, 4 * gib, gib, 0, rows, 0, 0);
+    const rep = try admit(a, path, 1, rows, 2048, 2048, 5, &te, 4 * gib, gib, 0, 0, 0, 64 * gib, 64 * gib);
+    try std.testing.expectEqual(Verdict.ok, rep.verdict);
+    try std.testing.expectEqualStrings("decode", rep.peak_pass);
+    try std.testing.expectApproxEqAbs(@as(f64, 18.95283522), rep.decode_gib, 1e-8);
+    const peak = try stagedPeakBytes(a, path, 1, rows, 2048, 2048, 5, &te, 4 * gib, gib, 0, 0, 0);
+    try std.testing.expectApproxEqAbs(rep.peak_gib * gib, @as(f64, @floatFromInt(peak)), 1.0);
+    try std.testing.expectError(error.StreamingReserveExceeded, checkReserve(peak, 0, reserve));
+
+    const small_rows: u32 = @intCast(config.requestRows(864, 480, 56, 0));
+    const small_reserve = config.streamingReserveBytes(20 * gib, 30 * gib, 4 * gib, gib, 0, small_rows, 0, 0);
+    const small_peak = try stagedPeakBytes(a, path, 1, small_rows, 864, 480, 56, &te, 4 * gib, gib, 0, 0, 0);
+    try checkReserve(small_peak, 0, small_reserve);
+    try checkReserve(small_peak, small_reserve - small_peak, small_reserve);
+    try std.testing.expectError(error.StreamingReserveExceeded, checkReserve(small_peak, small_reserve - small_peak + 1, small_reserve));
+    try std.testing.expectError(error.StreamingReserveExceeded, checkReserve(std.math.maxInt(u64), 1, std.math.maxInt(u64)));
 }
 
 test "stagedPeakBytes: streamed activation term below ROW_BYTES canvas bill" {

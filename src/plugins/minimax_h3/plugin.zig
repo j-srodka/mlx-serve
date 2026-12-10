@@ -915,8 +915,7 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
             defer dit_h.deinit();
             if (dit_stream_mod.refuseUnsupportedPack(gpa, &dit_h, e.geometry.dit.num_layers, e.vsa != null, two_time != null)) |why|
                 return Verdict.named(.unsupported, why);
-            // Same number `billRequest` publishes. Header passes are `admit`'s job;
-            // a second max here is a bill the scheduler never reserved.
+            // Use the published bill only when it covers the actual header-derived passes.
             const reserve = config.streamingReserveBytes(
                 dir.fileBytes("text_encoder.safetensors"),
                 config.ditFileBytes(dir, &e.machine),
@@ -927,6 +926,23 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
                 bcast_row,
                 up_ws,
             );
+            const header_peak = admission_mod.stagedPeakBytes(
+                gpa,
+                dit_path,
+                e.geometry.dit.num_layers,
+                @intCast(rows),
+                width,
+                height,
+                shape.frame_count,
+                &te_h,
+                dir.fileBytes("video_vae.safetensors"),
+                dir.fileBytes("audio_vae.safetensors"),
+                lora_bytes,
+                bcast_row,
+                te_stream.nonLayerBytes(&te_h),
+            ) catch return job.failure(error.OutOfMemory, "admission failed");
+            admission_mod.checkReserve(header_peak, up_ws, reserve) catch
+                return Verdict.named(.unsupported, "the canvas exceeds the streamed scheduler reserve: use a smaller canvas or fewer frames");
             const peak = reserve;
             const avail_s = config.availBytes(mem.host_avail, mem.gpu_limit, mem.gpu_active);
             break :blk .{ peak, avail_s, peak };
