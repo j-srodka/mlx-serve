@@ -186,9 +186,9 @@ pub fn payloadTooLargeMessage(buf: []u8, got: usize, cap: usize) []const u8 {
 /// can (a pack that cannot serve a flag refuses that request by name).
 pub fn healthBody(upscale_weights_present: bool) []const u8 {
     return if (upscale_weights_present)
-        "{\"status\":\"ok\",\"latent_suffix\":true,\"ref_latent_out\":true,\"ref_pins\":true,\"latent_refine\":true,\"refine_pins\":true,\"refine_refs\":true,\"latent_upscale_only\":true,\"latent_upscale\":true,\"encode_only\":true,\"edit_mask\":true,\"audio_only\":true,\"late_pin\":true,\"pin_output_flag\":true,\"pin_noise\":true}"
+        "{\"status\":\"ok\",\"latent_suffix\":true,\"ref_latent_out\":true,\"ref_pins\":true,\"latent_refine\":true,\"refine_pins\":true,\"refine_refs\":true,\"latent_upscale_only\":true,\"latent_upscale\":true,\"encode_only\":true,\"edit_mask\":true,\"audio_only\":true,\"late_pin\":true,\"pin_output_flag\":true,\"pin_noise\":true,\"dit_streaming\":true,\"token_reduction\":true}"
     else
-        "{\"status\":\"ok\",\"latent_suffix\":true,\"ref_latent_out\":true,\"ref_pins\":true,\"latent_refine\":true,\"refine_pins\":true,\"refine_refs\":true,\"latent_upscale_only\":true,\"latent_upscale\":false,\"encode_only\":true,\"edit_mask\":true,\"audio_only\":true,\"late_pin\":true,\"pin_output_flag\":true,\"pin_noise\":true}";
+        "{\"status\":\"ok\",\"latent_suffix\":true,\"ref_latent_out\":true,\"ref_pins\":true,\"latent_refine\":true,\"refine_pins\":true,\"refine_refs\":true,\"latent_upscale_only\":true,\"latent_upscale\":false,\"encode_only\":true,\"edit_mask\":true,\"audio_only\":true,\"late_pin\":true,\"pin_output_flag\":true,\"pin_noise\":true,\"dit_streaming\":true,\"token_reduction\":true}";
 }
 
 pub fn handleConnection(
