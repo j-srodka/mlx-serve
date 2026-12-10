@@ -949,6 +949,7 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
                 .lora_bytes = lora_bytes,
                 .bcast_row_bytes = bcast_row,
                 .auxiliary_bytes = up_ws,
+                .te = config.stream_budget.teDims(e.geometry.te),
             }) catch return Verdict.named(.unsupported, "streamed checkpoint headers could not be priced");
             const reserve = config.billRequest(dir, &e.machine, req.body);
             admission_mod.checkReserve(streamed_estimate.?.peak_bytes, up_ws, reserve) catch

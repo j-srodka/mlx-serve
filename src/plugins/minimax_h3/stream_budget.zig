@@ -6,6 +6,32 @@ const keys = @import("stream_keys.zig");
 
 pub const gib: u64 = 1 << 30;
 pub const max_unique_t = @import("geometry.zig").MAX_UNIQUE_T;
+/// Every streamed request is priced for the prompt ceiling `generateOne` enforces.
+pub const prompt_tokens: u64 = @import("geometry.zig").MAX_STREAM_PROMPT_TOKENS;
+
+/// The text encoder's geometry, as far as its transient memory depends on it: `inner` is heads x head_dim and
+/// `kv_inner` kv_heads x head_dim, the q/k/v projection widths. The defaults are the shipped pack's Qwen3
+/// (`config.json` `text_encoder`), so a caller that names none is priced for that encoder, not for nothing.
+pub const TeDims = struct {
+    hidden: u32 = 5120,
+    intermediate: u32 = 25600,
+    inner: u32 = 8192,
+    kv_inner: u32 = 1024,
+    bytes_per_elem: u32 = 2,
+};
+
+/// The encoder's own dims, from the pack's `config.json` — the same source `TextEncoder.load` reads.
+pub fn teDims(cfg: @import("geometry.zig").TeConfig) TeDims {
+    const head_dim: u32 = @intCast(@max(cfg.head_dim, 1));
+    const heads: u32 = @intCast(@max(cfg.heads, 1));
+    const kv_heads: u32 = @intCast(@max(cfg.kv_heads, 1));
+    return .{
+        .hidden = @intCast(@max(cfg.hidden, 1)),
+        .intermediate = @intCast(@max(cfg.intermediate, 1)),
+        .inner = heads * head_dim,
+        .kv_inner = kv_heads * head_dim,
+    };
+}
 
 pub const Request = struct {
     num_layers: u32 = 50,
@@ -18,6 +44,7 @@ pub const Request = struct {
     lora_bytes: u64 = 0,
     bcast_row_bytes: u64 = 0,
     auxiliary_bytes: u64 = 0,
+    te: TeDims = .{},
 };
 
 pub const Footprint = struct {
@@ -52,6 +79,29 @@ fn tableBytes(r: Request) !u64 {
     return std.math.mul(u64, try std.math.mul(u64, time_rows, columns), 4);
 }
 
+/// The text encoder's transient at the priced prompt ceiling, one forward of `prompt_tokens` rows.
+///
+/// A Qwen3 layer (`sdk/blocks/text_encoders/qwen3.zig` `layerForward`) holds, per token, at its widest moment:
+///   - the SwiGLU MLP trio — `silu(gate(hn))`, `up(hn)` and their product — 3 x intermediate;
+///   - the residual/norm hidden states (`xn`, `h1`, `hn`, the closing add) — 4 x hidden;
+///   - q, k, v and the attention output — 2 x inner + 2 x kv_inner;
+/// plus the additive causal mask, one row per token: tokens x tokens.
+/// The SDPA is fused (`g.sdpa`), so it never materializes the heads x tokens x tokens score matrix — that is why
+/// the score matrix is not billed here, and why this bound is the MLP's 3 x intermediate that a 0.30 GiB flat
+/// allowance could not have covered at 25600 wide.
+fn teTransientBytes(d: TeDims) !u64 {
+    const per_token = blk: {
+        const h = try std.math.mul(u64, d.hidden, 4);
+        const q = try std.math.mul(u64, d.inner, 2);
+        const kv = try std.math.mul(u64, d.kv_inner, 2);
+        const mlp = try std.math.mul(u64, d.intermediate, 3);
+        break :blk try std.math.add(u64, try std.math.add(u64, h, q), try std.math.add(u64, kv, mlp));
+    };
+    const activations = try std.math.mul(u64, per_token, prompt_tokens);
+    const mask = try std.math.mul(u64, prompt_tokens, prompt_tokens);
+    return std.math.mul(u64, try std.math.add(u64, activations, mask), d.bytes_per_elem);
+}
+
 pub fn estimate(f: Footprint, r: Request) !Estimate {
     const gb: f64 = @floatFromInt(gib);
     const tables = try tableBytes(r);
@@ -59,8 +109,12 @@ pub fn estimate(f: Footprint, r: Request) !Estimate {
     const slots = try std.math.mul(u64, 2 * @min(3, f.streamed_blocks), f.block_stream_bytes);
     const rest = try std.math.sub(u64, f.non_block_bytes, f.adaln_bytes);
     const shared = try std.math.add(u64, try std.math.add(u64, rest, slots), try std.math.add(u64, r.lora_bytes, tables));
-    // TE and all its layer weights are freed before modulation precompute starts.
-    const encode = (@as(f64, @floatFromInt(try std.math.add(u64, f.te_layer_bytes, f.te_embed_bytes))) / gb + 0.30) * 1.10;
+    // TE and all its layer weights are freed before modulation precompute starts. The encoder streams its
+    // layers, but the PROMPT is one forward at the accepted ceiling (`MAX_STREAM_PROMPT_TOKENS`), whose
+    // activation transient is derived from the encoder's own geometry — the old flat 0.30 GiB presumed a
+    // prompt far shorter than the ceiling a streamed request may now carry.
+    const te_live = try std.math.add(u64, try std.math.add(u64, f.te_layer_bytes, f.te_embed_bytes), try teTransientBytes(r.te));
+    const encode = @as(f64, @floatFromInt(te_live)) / gb * 1.10;
     // Precompute evaluates and frees ONE block's AdaLN before touching the next.
     const precompute = (@as(f64, @floatFromInt(try std.math.add(u64, shared, f.max_adaln_bytes))) / gb + 0.30) * 1.10;
     const broadcast = try std.math.mul(u64, r.rows, r.bcast_row_bytes);
@@ -173,6 +227,63 @@ pub fn fromPack(a: std.mem.Allocator, dir: *const abi.PackDir, r: Request) !Esti
     }
     for (layers) |n| f.te_layer_bytes = @max(f.te_layer_bytes, n);
     return estimate(f, r);
+}
+
+test "admission: the streamed encode phase covers the text encoder's transient at the prompt ceiling" {
+    // The shipped pack's Qwen3: hidden 5120, intermediate 25600, inner 8192, kv inner 1024, bf16.
+    // Computed HERE from those dims, not through the estimate, so the assertion cannot agree with
+    // the pricing by construction. The old flat 0.30 GiB allowance did not cover the MLP trio.
+    const tokens: u64 = 4096;
+    const dims = TeDims{ .hidden = 5120, .intermediate = 25600, .inner = 8192, .kv_inner = 1024 };
+    const mlp_trio = 3 * tokens * dims.intermediate * 2; // silu(gate(hn)), up(hn), their product
+    const hidden_sized = 4 * tokens * dims.hidden * 2; // xn, h1, hn, the closing add
+    const attn_sized = (2 * dims.inner + 2 * dims.kv_inner) * tokens * 2; // q, k, v, attn out
+    const mask = tokens * tokens * 2; // additive causal mask, one row per token
+    const claimed = mlp_trio + hidden_sized + attn_sized + mask;
+    // Three 25600-wide MLP buffers at 4096 tokens are 0.586 GiB, twice the allowance it replaced.
+    try std.testing.expect(mlp_trio > gib / 2);
+    try std.testing.expect(claimed > 3 * gib / 10);
+
+    const f: Footprint = .{
+        .non_block_bytes = 14777059904,
+        .adaln_bytes = 13858876416,
+        .max_adaln_bytes = 276562944,
+        .streamed_blocks = 50,
+        .block_stream_bytes = 409436160,
+        .te_layer_bytes = 518083072,
+        .te_embed_bytes = 1555824640,
+        .video_vae_bytes = 5207808496,
+        .audio_vae_bytes = 605254808,
+    };
+    const e = try estimate(f, .{ .rows = 7071, .width = 864, .height = 480, .frames = 56, .steps = 6, .lora_bytes = 779849816, .te = dims });
+    const encode_bytes = e.encode_gib * @as(f64, @floatFromInt(gib));
+    // The phase covers the layer's weights, the embedding and every buffer the layer holds at once.
+    const needed = f.te_layer_bytes + f.te_embed_bytes + claimed;
+    try std.testing.expect(encode_bytes > @as(f64, @floatFromInt(needed)));
+    // And the transient is priced from the geometry: a wider encoder prices wider.
+    var wider = dims;
+    wider.intermediate *= 2;
+    const wide = try estimate(f, .{ .rows = 7071, .width = 864, .height = 480, .frames = 56, .steps = 6, .lora_bytes = 779849816, .te = wider });
+    try std.testing.expectApproxEqAbs(@as(f64, @floatFromInt(mlp_trio)) / @as(f64, @floatFromInt(gib)) * 1.10, wide.encode_gib - e.encode_gib, 1e-9);
+}
+
+test "admission: an encode-dominated TE geometry cannot hide behind the decode term" {
+    // A configurable pack with a very wide MLP: its three weights are 8.05 GB and its 4096-token
+    // trio is 6.44 GiB, so no DiT/VAE/decode term can stand in for the encoder's own transient.
+    const dims = TeDims{ .hidden = 5120, .intermediate = 262144, .inner = 8192, .kv_inner = 1024 };
+    const tokens: u64 = 4096;
+    const mlp_trio = 3 * tokens * dims.intermediate * 2;
+    const mlp_weights = 3 * @as(u64, dims.intermediate) * dims.hidden * 2;
+    try std.testing.expectEqual(6 * gib, mlp_trio);
+    const f: Footprint = .{ .te_layer_bytes = mlp_weights + 2 * gib, .te_embed_bytes = gib };
+    // A small canvas keeps precompute, denoise and decode out of the way, as a dense pack's would not.
+    const e = try estimate(f, .{ .rows = 64, .width = 64, .height = 64, .frames = 5, .steps = 6, .te = dims });
+    try std.testing.expectEqualStrings("encode", e.peak_pass);
+    const encode_bytes = e.encode_gib * @as(f64, @floatFromInt(gib));
+    try std.testing.expect(encode_bytes > @as(f64, @floatFromInt(f.te_layer_bytes + f.te_embed_bytes + mlp_trio)));
+    try std.testing.expect(e.decode_gib < e.encode_gib / 4);
+    try std.testing.expect(e.denoise_gib < e.encode_gib / 4);
+    try std.testing.expect(e.precompute_gib < e.encode_gib / 4);
 }
 
 test "admission: streamed header rejects invalid offsets and payload past EOF" {
