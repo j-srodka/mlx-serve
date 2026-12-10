@@ -13,6 +13,9 @@ pub const Report = struct {
     non_block_gib: f64,
     peak_pass: []const u8,
     peak_gib: f64,
+    encode_gib: f64,
+    denoise_gib: f64,
+    decode_gib: f64,
     free_now_gib: f64,
     mac_can_give_gib: f64,
     message: []const u8,
@@ -77,7 +80,9 @@ fn computePasses(
     const denoise_gib = (@as(f64, @floatFromInt(denoise_weights)) / gib_f + 0.185 * @as(f64, @floatFromInt(rows)) / 1000.0) * 1.10;
     const mp = @as(f64, @floatFromInt(width * height)) / 1e6;
     const decode_work = 1.30 + 2.55 * mp;
-    const decode_gib = (@as(f64, @floatFromInt(vae_file_bytes)) / gib_f + decode_work + @as(f64, @floatFromInt(frames * width * height * 3)) / gib_f) * 1.10;
+    // RGB is f32, and the audio VAE stays loaded beside the video decoder.
+    const rgb_bytes = @as(u64, frames) * width * height * 3 * 4;
+    const decode_gib = ((@as(f64, @floatFromInt(vae_file_bytes + audio_vae_bytes + rgb_bytes)) / gib_f) + decode_work) * 1.10;
     return .{ .encode_gib = encode_gib, .denoise_gib = denoise_gib, .decode_gib = decode_gib };
 }
 
@@ -138,6 +143,9 @@ pub fn admit(
         .non_block_gib = @as(f64, @floatFromInt(plan.non_block_bytes)) / gib_f,
         .peak_pass = peak_pass,
         .peak_gib = peak_gib,
+        .encode_gib = passes.encode_gib,
+        .denoise_gib = passes.denoise_gib,
+        .decode_gib = passes.decode_gib,
         .free_now_gib = free_gib,
         .mac_can_give_gib = can_give,
         .message = msg,
@@ -146,11 +154,14 @@ pub fn admit(
 
 pub fn formatJson(a: std.mem.Allocator, r: Report) ![]u8 {
     // Members spliced into `{"type":"complete", …}`. A second `"type"` is a duplicate key.
-    return std.fmt.allocPrint(a, "\"admission\":{{\"verdict\":\"{s}\",\"dit_total\":{d:.3},\"block_stream\":{d:.3},\"non_block\":{d:.3},\"passes\":{{\"encode\":0,\"denoise\":0,\"decode\":0}},\"peak_pass\":\"{s}\",\"peak_gib\":{d:.2},\"free_now_gib\":{d:.2},\"mac_can_give_gib\":{d:.2},\"message\":\"{s}\"}}", .{
+    return std.fmt.allocPrint(a, "\"admission\":{{\"verdict\":\"{s}\",\"dit_total\":{d:.3},\"block_stream\":{d:.3},\"non_block\":{d:.3},\"passes\":{{\"encode\":{d:.3},\"denoise\":{d:.3},\"decode\":{d:.3}}},\"peak_pass\":\"{s}\",\"peak_gib\":{d:.2},\"free_now_gib\":{d:.2},\"mac_can_give_gib\":{d:.2},\"message\":\"{s}\"}}", .{
         @tagName(r.verdict),
         r.dit_total_gib,
         r.block_stream_gib,
         r.non_block_gib,
+        r.encode_gib,
+        r.denoise_gib,
+        r.decode_gib,
         r.peak_pass,
         r.peak_gib,
         r.free_now_gib,
@@ -178,6 +189,9 @@ test "admission: formatJson is valid JSON members inside a complete envelope" {
         .non_block_gib = 0.5,
         .peak_pass = "denoise",
         .peak_gib = 10.0,
+        .encode_gib = 1.25,
+        .denoise_gib = 10.0,
+        .decode_gib = 4.5,
         .free_now_gib = 20.0,
         .mac_can_give_gib = 30.0,
         .message = "",
@@ -199,6 +213,9 @@ test "admission: formatJson includes verdict and peak_pass" {
         .non_block_gib = 0.8,
         .peak_pass = "encode",
         .peak_gib = 12.3,
+        .encode_gib = 12.3,
+        .denoise_gib = 4,
+        .decode_gib = 2,
         .free_now_gib = 8.0,
         .mac_can_give_gib = 20.0,
         .message = "busy now",
@@ -207,4 +224,6 @@ test "admission: formatJson includes verdict and peak_pass" {
     try std.testing.expect(std.mem.indexOf(u8, body, "\"verdict\":\"busy\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "\"peak_pass\":\"encode\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "\"peak_gib\":12.30") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"encode\":12.300") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"denoise\":0") == null);
 }

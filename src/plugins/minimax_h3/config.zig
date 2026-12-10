@@ -197,13 +197,66 @@ fn bodyFlag(o: std.json.ObjectMap, key: []const u8) bool {
     return v == .bool and v.bool;
 }
 
+/// Non-negative integer, clamped to `u32`. A float is absent, matching `Body.uint`.
 fn bodyU32(o: std.json.ObjectMap, key: []const u8, default: u32) u32 {
     const v = o.get(key) orelse return default;
-    return switch (v) {
-        .integer => |n| if (n < 0) default else @intCast(@min(n, std.math.maxInt(u32))),
-        .float => |f| if (f < 0) default else @intFromFloat(f),
-        else => default,
-    };
+    if (v != .integer or v.integer < 0) return default;
+    const n: u64 = @intCast(v.integer);
+    if (n > std.math.maxInt(u32)) return std.math.maxInt(u32);
+    return @intCast(n);
+}
+
+fn bodyKeyframeCount(o: std.json.ObjectMap) u32 {
+    var n: u32 = 0;
+    inline for (.{ "first_frame_image", "last_frame_image" }) |key| {
+        if (o.get(key)) |v| {
+            if (v == .string and v.string.len > 0) n += 1;
+        }
+    }
+    return n;
+}
+
+fn bodyLoraBytes(o: std.json.ObjectMap) u64 {
+    const v = o.get("lora_paths") orelse return 0;
+    if (v != .array) return 0;
+    var n: u64 = 0;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    for (v.array.items) |item| {
+        if (item != .string or item.string.len == 0) continue;
+        const f = std.Io.Dir.openFileAbsolute(io, item.string, .{}) catch continue;
+        const st = f.stat(io) catch {
+            f.close(io);
+            continue;
+        };
+        f.close(io);
+        n += st.size;
+    }
+    return n;
+}
+
+/// Same working set as `upscaler.workingSetBytes` (config.zig cannot import it).
+fn upscaleWorkingSet(lat_h: u32, lat_w: u32, latent_t: u32) u64 {
+    const w: u64 = 364 << 20;
+    const frames: u64 = @min(@as(u64, latent_t), 32 + 48);
+    const feat = frames * 640 * @as(u64, lat_h) * lat_w * 2;
+    return w + feat * 6;
+}
+
+/// Streamed scheduler reserve. `activationBytes` already includes `rows * bcast_row`.
+pub fn streamingReserveBytes(
+    te: u64,
+    dit_file: u64,
+    video_vae: u64,
+    audio_vae: u64,
+    lora_bytes: u64,
+    rows: u64,
+    bcast_row: u64,
+    upscale_bytes: u64,
+) u64 {
+    const stream_load = streamedLoadPeakBytes(te, dit_file, video_vae, audio_vae, lora_bytes);
+    const act = activationBytes(rows, bcast_row);
+    const slot_est = if (dit_file > 0) 6 * (dit_file / 50) else 0;
+    return stream_load + act + slot_est + upscale_bytes;
 }
 
 /// Scheduler reserve. Legacy bodies reserve nothing (the step refuses a canvas that does not fit).
@@ -230,17 +283,18 @@ pub fn billRequest(dir: *const abi.PackDir, m: *const abi.Machine, body: abi.Str
     const speed = h3.resolveSpeed(fast, turbo);
     const bcast_row: u64 = if (speed.bcast_k > 0) @as(u64, g.dit.num_layers) * g.dit.hidden_size * 2 else 0;
     const shape = h3.temporalShape(frames);
-    const rows = requestRows(width, height, shape.frame_count, 0);
+    // References, ref audio, and ref-mod files are refused by the step: their
+    // own geometry is not knowable from this body, so they are not priced here.
+    const rows = requestRows(width, height, shape.frame_count, bodyKeyframeCount(o));
     const te = dir.fileBytes("text_encoder.safetensors");
     const dit_file = ditFileBytes(dir, m);
-    const lora = dir.fileBytes("turbo_lora.safetensors");
+    var lora = dir.fileBytes("turbo_lora.safetensors");
+    if (!turbo) lora = 0;
+    lora += bodyLoraBytes(o);
     const vv = dir.fileBytes("video_vae.safetensors");
     const av = dir.fileBytes("audio_vae.safetensors");
-    const stream_load = streamedLoadPeakBytes(te, dit_file, vv, av, lora);
-    const act = activationBytes(rows, bcast_row);
-    const bcast_cache = rows * bcast_row;
-    const slot_est = if (dit_file > 0) 6 * (dit_file / 50) else 0;
-    return stream_load + act + bcast_cache + slot_est;
+    const up = if (o.get("latent_upscale") != null) upscaleWorkingSet(height / h3.VAE_SPATIAL, width / h3.VAE_SPATIAL, shape.latent_t) else 0;
+    return streamingReserveBytes(te, dit_file, vv, av, lora, rows, bcast_row, up);
 }
 
 test "billRequest: dit_streaming fast bills the broadcast cache above turbo" {
@@ -298,6 +352,45 @@ test "billRequest: dit_streaming fast bills the broadcast cache above turbo" {
     try std.testing.expect(fast > turbo);
     try std.testing.expect(fast > 0 and turbo > 0);
     try std.testing.expectEqual(@as(u64, 0), plain);
+    const keyed = billRequest(&dir, &machine, abi.Str.of(
+        \\{"dit_streaming":true,"fast":true,"width":864,"height":480,"num_frames":56,"first_frame_image":"x"}
+    ));
+    const refs = billRequest(&dir, &machine, abi.Str.of(
+        \\{"dit_streaming":true,"fast":true,"width":864,"height":480,"num_frames":56,"ref_images":["a"]}
+    ));
+    const up = billRequest(&dir, &machine, abi.Str.of(
+        \\{"dit_streaming":true,"fast":true,"width":864,"height":480,"num_frames":56,"latent_upscale":{"factor":2}}
+    ));
+    try std.testing.expect(keyed > fast);
+    // A reference is not priced. The step refuses it; a larger bill here would be a guess.
+    try std.testing.expectEqual(fast, refs);
+    try std.testing.expect(up > fast);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const g = try geometry(arena.allocator(), "{}");
+    const speed = h3.resolveSpeed(true, false);
+    const bcast: u64 = if (speed.bcast_k > 0) @as(u64, g.dit.num_layers) * g.dit.hidden_size * 2 else 0;
+    const shape = h3.temporalShape(56);
+    const rows = requestRows(864, 480, shape.frame_count, 0);
+    const preflight = streamingReserveBytes(20 << 30, ditFileBytes(&dir, &machine), 4 << 30, 1 << 30, 0, rows, bcast, 0);
+    try std.testing.expect(fast >= preflight);
+    try std.testing.expectEqual(preflight, fast);
+    const fractional = billRequest(&dir, &machine, abi.Str.of(
+        \\{"dit_streaming":true,"fast":true,"width":864.5,"height":480,"num_frames":56}
+    ));
+    const huge = billRequest(&dir, &machine, abi.Str.of(
+        \\{"dit_streaming":true,"fast":true,"width":1e100,"height":480,"num_frames":56}
+    ));
+    const clamped = billRequest(&dir, &machine, abi.Str.of(
+        \\{"dit_streaming":true,"fast":true,"width":5000000000,"height":480,"num_frames":56}
+    ));
+    try std.testing.expect(fractional != fast);
+    try std.testing.expectEqual(fractional, huge);
+    try std.testing.expect(clamped != fast);
+    const once = streamingReserveBytes(1, 1, 1, 1, 0, 10, 4, 0);
+    const act = activationBytes(10, 4);
+    // dit_file 1 has no slot estimate, so a second `rows * bcast_row` would show up here.
+    try std.testing.expectEqual(streamedLoadPeakBytes(1, 1, 1, 1, 0) + act, once);
 }
 
 test "billRequest: dit_streaming bills above load; resident kill switch alone does not" {

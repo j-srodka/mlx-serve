@@ -11,6 +11,12 @@ const MfLinear = mage_flow.MfLinear;
 const S = mlx.mlx_stream;
 const testing = std.testing;
 const stream_io = std.Io.Threaded.global_single_threaded.io();
+
+/// Test-only. Production leaves both fields null.
+var init_fault: struct {
+    slot_inserts: ?usize = null,
+    spawn_index: ?usize = null,
+} = .{};
 const TensorMap = std.StringHashMapUnmanaged;
 
 fn tensorKey(a: std.mem.Allocator, part: []const u8, param: []const u8) ![]const u8 {
@@ -255,7 +261,7 @@ pub const SlotArrays = struct {
 
 pub const BlockStreamer = struct {
     allocator: std.mem.Allocator,
-    path: []u8,
+    path: [:0]u8,
     fd: io_expert.UncachedFd,
     plan: Plan,
     slots: []SlotArrays,
@@ -275,17 +281,21 @@ pub const BlockStreamer = struct {
     pub fn init(a: std.mem.Allocator, dit_path: []const u8, num_layers: u32, policy: Policy, s: S) !*BlockStreamer {
         var header = try scanHeader(a, dit_path);
         defer header.deinit();
+        // One owner. `handed` is set only after `self` holds every resource, so the
+        // early frees and `deinit` never run on the same handles.
         var plan = try planStreamed(a, &header, num_layers, policy);
-        errdefer plan.deinit(a);
+        var handed = false;
+        errdefer if (!handed) plan.deinit(a);
         const pathz = try a.dupeSentinel(u8, dit_path, 0);
-        errdefer a.free(pathz);
+        errdefer if (!handed) a.free(pathz);
         const fd = try io_expert.openUncached(pathz.ptr, null);
-        errdefer fd.close();
+        errdefer if (!handed) fd.close();
 
         var key_arena = std.heap.ArenaAllocator.init(a);
-        errdefer key_arena.deinit();
+        errdefer if (!handed) key_arena.deinit();
         const kar = key_arena.allocator();
         var template: TensorMap(TensorSpec) = .empty;
+        errdefer if (!handed) template.deinit(kar);
         for (plan.streamed) |b| {
             for (plan.by_block[b].items) |t| {
                 const k = try tensorKey(kar, t.part_path, t.param);
@@ -296,39 +306,46 @@ pub const BlockStreamer = struct {
 
         const nslots = policy.slotCount(@intCast(plan.streamed.len));
         const slots = try a.alloc(SlotArrays, nslots);
-        errdefer a.free(slots);
+        errdefer if (!handed) a.free(slots);
         for (slots) |*sl| sl.* = .{ .arrays = .empty, .staging = .empty, .read_done = .{ .done = true } };
+        errdefer if (!handed) for (slots) |*sl| freeSlotArrays(a, sl);
 
         var slot_bytes: u64 = 0;
+        var inserts: usize = 0;
         var kit = template.keyIterator();
         while (kit.next()) |key| {
             const spec = template.get(key.*).?;
             slot_bytes += spec.nbytes;
             for (slots) |*sl| {
+                if (init_fault.slot_inserts) |n| if (inserts == n) return error.DitStreamInitFault;
                 const arr = try zerosForSpec(spec, s);
-                errdefer _ = mlx.mlx_array_free(arr);
-                const dup_k = try a.dupe(u8, key.*);
-                try sl.arrays.put(a, dup_k, arr);
-                const stage = try a.alloc(u8, @intCast(spec.nbytes));
-                const dup_k2 = try a.dupe(u8, key.*);
-                try sl.staging.put(a, dup_k2, stage);
+                const dup_k = a.dupe(u8, key.*) catch |e| {
+                    _ = mlx.mlx_array_free(arr);
+                    return e;
+                };
+                sl.arrays.put(a, dup_k, arr) catch |e| {
+                    a.free(dup_k);
+                    _ = mlx.mlx_array_free(arr);
+                    return e;
+                };
+                const stage = a.alloc(u8, @intCast(spec.nbytes)) catch |e| return e;
+                const dup_k2 = a.dupe(u8, key.*) catch |e| {
+                    a.free(stage);
+                    return e;
+                };
+                sl.staging.put(a, dup_k2, stage) catch |e| {
+                    a.free(dup_k2);
+                    a.free(stage);
+                    return e;
+                };
+                inserts += 1;
             }
         }
 
-        const self = try a.create(BlockStreamer);
-        errdefer {
-            for (slots) |*sl| freeSlotArrays(a, sl);
-            a.free(slots);
-            template.deinit(kar);
-            key_arena.deinit();
-            plan.deinit(a);
-            fd.close();
-            a.free(pathz);
-            a.destroy(self);
-        }
         const nw = if (nslots > 0) @min(policy.workers, @as(u32, 4)) else 0;
         const workers = if (nw > 0) try a.alloc(std.Thread, nw) else @as([]std.Thread, &.{});
-        errdefer a.free(workers);
+        errdefer if (!handed and nw > 0) a.free(workers);
+        const self = try a.create(BlockStreamer);
         self.* = .{
             .allocator = a,
             .path = pathz,
@@ -341,11 +358,14 @@ pub const BlockStreamer = struct {
             .workers = workers,
             .workers_started = 0,
         };
-        for (self.workers) |*t| {
+        handed = true;
+        // Join is registered before the first spawn. A later failure joins whoever started.
+        errdefer self.deinit();
+        for (self.workers, 0..) |*t, i| {
+            if (init_fault.spawn_index) |n| if (i == n) return error.DitStreamInitFault;
             t.* = try std.Thread.spawn(.{}, workerMain, .{self});
             self.workers_started += 1;
         }
-        errdefer joinWorkers(self);
         var primed: u32 = 0;
         while (primed < nslots and primed < self.plan.streamed.len) : (primed += 1) {
             try self.scheduleRead(self.plan.streamed[primed], &self.slots[primed]);
@@ -778,6 +798,29 @@ test "dit stream: acquire fails after a truncated read" {
     // The span is past EOF, so the scan refuses it before a slot is uploaded.
     const err = BlockStreamer.init(a, path, 1, .{ .workers = 1, .prefetch = 0, .pipeline = false }, s);
     try testing.expectError(error.DitStreamTruncated, err);
+}
+
+test "dit stream: init joins a worker when a later spawn fails and frees a partial slot" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const hdr =
+        \\{"blocks.0.attn.qkv_proj.weight":{"dtype":"U32","shape":[2,2],"data_offsets":[0,16]},"blocks.0.attn.qkv_proj.scales":{"dtype":"BF16","shape":[2,2],"data_offsets":[16,24]}}
+    ;
+    const path = try writeMiniSafetensors(&tmp, hdr, 24);
+    defer a.free(path);
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+
+    init_fault = .{ .spawn_index = 1 };
+    defer init_fault = .{};
+    const spawned = BlockStreamer.init(a, path, 1, .{ .workers = 2, .prefetch = 0, .pipeline = false }, s);
+    try testing.expectError(error.DitStreamInitFault, spawned);
+
+    init_fault = .{ .slot_inserts = 1 };
+    const partial = BlockStreamer.init(a, path, 1, .{ .workers = 1, .prefetch = 0, .pipeline = false }, s);
+    try testing.expectError(error.DitStreamInitFault, partial);
 }
 
 test "dit stream: placeholderLinear holds metadata only" {

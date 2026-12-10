@@ -3586,7 +3586,11 @@ pub const TextEncoder = struct {
                 defer w.deinit();
                 var layer = try loadLayer(allocator, &w, @intCast(li), self.cfg, self.dtype, s);
                 defer layer.deinit();
-                break :blk try self.layerForward(&layer, h, mask, rope, seq, s);
+                const y = try self.layerForward(&layer, h, mask, rope, seq, s);
+                // The layer graph still names this layer's weights. Eval before the
+                // next load so only one layer is live.
+                try mlx.check(mlx.mlx_array_eval(y));
+                break :blk y;
             } else try self.layerForward(&self.layers[li], h, mask, rope, seq, s);
             _ = mlx.mlx_array_free(h);
             h = nx;
@@ -3596,6 +3600,7 @@ pub const TextEncoder = struct {
                 const summed = try addA(h, pad, s);
                 _ = mlx.mlx_array_free(h);
                 h = summed;
+                if (te_path != null) try mlx.check(mlx.mlx_array_eval(h));
             }
         }
         return h;

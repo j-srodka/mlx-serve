@@ -624,6 +624,16 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     const dir = req.dir orelse return Verdict.refuse(.failed, "minimax_h3: the host gave no pack dir");
     var b = job.Body.parse(gpa, req.body.slice()) orelse return bad("invalid JSON body");
     defer b.deinit();
+    // Before encode_only and refine:false. Both of those load weights and write a sidecar.
+    if (b.flag("admission_only")) {
+        if (!b.flag("dit_streaming")) return bad("admission_only requires dit_streaming");
+        if (b.flag("encode_only")) return Verdict.named(.unsupported, "admission_only does not load weights; omit latent sidecars, latent_upscale, and references");
+        if (b.get("refine")) |rv| if (rv == .bool and !rv.bool)
+            return Verdict.named(.unsupported, "admission_only does not load weights; omit latent sidecars, latent_upscale, and references");
+        inline for (.{ "latent_init_path", "latent_prefix_path", "latent_suffix_path", "latent_upscale", "latent_mask_path", "ref_images", "ref_videos", "ref_audios", "ref_mod_paths" }) |field| {
+            if (fieldSet(&b, field)) return Verdict.named(.unsupported, "admission_only does not load weights; omit latent sidecars, latent_upscale, and references");
+        }
+    }
     if (b.flag("encode_only")) {
         const frames = b.get("video_frames") orelse return req.refuseFmt(.unsupported, "missing 'video_frames'", "'encode_only' needs 'video_frames': base64 JPEG frames", .{});
         const out = b.str("latent_out") orelse return bad("'latent_out' must be an absolute path");
@@ -815,6 +825,14 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     }
     const has_live_refs = fieldSet(&b, "ref_images") or fieldSet(&b, "ref_videos") or fieldSet(&b, "ref_audios");
     const has_ref_mod_paths = fieldSet(&b, "ref_mod_paths");
+    // Their real geometry is not in the scheduler bill (own pixel size, own audio length, ref-mod metadata).
+    if (dit_streaming and (has_live_refs or has_ref_mod_paths))
+        return Verdict.named(.unsupported, "dit_streaming cannot price reference images, audio, or ref_mod files; omit them");
+    if (admission_only) {
+        if (!dit_streaming) return bad("admission_only requires dit_streaming");
+        if (has_latent_init or has_latent_prefix_path or has_latent_suffix_path or has_latent_upscale or has_latent_mask or has_live_refs or has_ref_mod_paths)
+            return Verdict.named(.unsupported, "admission_only does not load weights; omit latent sidecars, latent_upscale, and references");
+    }
     if (has_ref_mod_paths and fieldSet(&b, "ref_images"))
         return Verdict.named(.unsupported, "do not mix 'ref_mod_paths' with ref_images");
     if ((has_live_refs or has_ref_mod_paths) and !e.supports_refs)
@@ -867,6 +885,7 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     };
     const rows = config.requestRows(width, height, shape.frame_count, @intCast(kfs.n)) + h3.refCondRows(ref_blocks);
     const activations = config.activationBytes(rows, bcast_row);
+    if (dit_streaming) _ = e.resident.release();
     const mem = memNow(req);
     const plan = if (dit_streaming) null else residentFor(e, dir, activations, mem);
     if (plan == null) {
@@ -896,23 +915,21 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
             defer dit_h.deinit();
             if (dit_stream_mod.refuseUnsupportedPack(gpa, &dit_h, e.geometry.dit.num_layers, e.vsa != null, two_time != null)) |why|
                 return Verdict.named(.unsupported, why);
-            const peak = admission_mod.stagedPeakBytes(
-                gpa,
-                dit_path,
-                e.geometry.dit.num_layers,
-                @intCast(rows),
-                width,
-                height,
-                shape.frame_count,
-                &te_h,
+            // Same number `billRequest` publishes. Header passes are `admit`'s job;
+            // a second max here is a bill the scheduler never reserved.
+            const reserve = config.streamingReserveBytes(
+                dir.fileBytes("text_encoder.safetensors"),
+                config.ditFileBytes(dir, &e.machine),
                 dir.fileBytes("video_vae.safetensors"),
                 dir.fileBytes("audio_vae.safetensors"),
                 lora_bytes,
+                rows,
                 bcast_row,
-                te_stream.nonLayerBytes(&te_h),
-            ) catch return job.failure(error.OutOfMemory, "out of memory");
+                up_ws,
+            );
+            const peak = reserve;
             const avail_s = config.availBytes(mem.host_avail, mem.gpu_limit, mem.gpu_active);
-            break :blk .{ peak + up_ws, avail_s, peak };
+            break :blk .{ peak, avail_s, peak };
         } else blk: {
             const dit = config.ditResidentBytes(config.ditFileBytes(dir, &e.machine), two_time == null) + (if (turbo) dir.fileBytes("turbo_lora.safetensors") else 0);
             const bill = config.canvasBill(dit, activations, mem.host_avail, mem.gpu_limit, mem.gpu_active, mlx.cudaAvailable());
@@ -1848,6 +1865,134 @@ test "minimax_h3 plugin: a canvas past the live memory is refused before any sta
     try testing.expect(v.code == .unsupported);
     try testing.expect(std.mem.startsWith(u8, buf[0..len], "64x64 x 5 frames needs ~"));
     try testing.expect(std.mem.endsWith(u8, buf[0..len], "GB is available: use a smaller canvas or fewer frames"));
+}
+
+test "minimax_h3 plugin: streaming releases the resident cache an ordinary request kept" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var pack = try MediaPack.open(arena.allocator());
+    defer pack.close();
+    const e: *Engine = @ptrCast(@alignCast(pack.engine));
+    const m_big: abi.Machine = .{ .ram_total = 64 << 30, .ram_available = 64 << 30 };
+    var obuf: [512]u8 = undefined;
+    var olen: usize = 0;
+    const odir = pack.mem.packDir();
+    const Quiet = struct {
+        fn report(_: ?*anyopaque, _: abi.Str, _: u32, _: u32) callconv(.c) void {}
+        fn boundary(_: ?*anyopaque) callconv(.c) bool {
+            return false;
+        }
+    };
+    const ordinary: abi.Request = .{
+        .body = .of(pack.fx.body),
+        .machine = &m_big,
+        .dir = &odir,
+        .message = .{ .ptr = &obuf, .cap = obuf.len, .len = &olen },
+    };
+    const ran = table.step(pack.engine, &ordinary, &.{ .ctx = null, .report = Quiet.report, .boundary = Quiet.boundary });
+    try testing.expect(ran.code == .ok);
+    try testing.expect(e.resident.te != null or e.resident.dit != null);
+    e.resident.bytes = 99;
+    const dir = pack.mem.packDir();
+    const kept = residentFor(e, &dir, 1 << 20, .{ .host_avail = 64 << 30, .total = 64 << 30, .gpu_limit = 0, .gpu_active = 0 });
+    if (config.residentEnabled()) {
+        try testing.expect(kept != null);
+        try testing.expectEqual(@as(u64, 99), e.resident.bytes);
+    } else {
+        try testing.expect(kept == null);
+        e.resident.bytes = 99;
+    }
+    const m: abi.Machine = .{ .ram_total = 64 << 30, .ram_available = 64 << 30 };
+    var buf: [4096]u8 = undefined;
+    var len: usize = 0;
+    const req: abi.Request = .{
+        .body = .of("{\"prompt\":\"x\",\"width\":64,\"height\":64,\"num_frames\":5,\"dit_streaming\":true,\"admission_only\":true}"),
+        .machine = &m,
+        .dir = &dir,
+        .message = .{ .ptr = &buf, .cap = buf.len, .len = &len },
+    };
+    const v = table.step(pack.engine, &req, &.{ .ctx = null, .report = Quiet.report, .boundary = Quiet.boundary });
+    // Release runs before the header plan. This fixture's bf16 blocks are refused by name; a pack that admits still returns the pass JSON.
+    try testing.expectEqual(@as(u64, 0), e.resident.bytes);
+    try testing.expect(e.resident.te == null);
+    try testing.expect(e.resident.dit == null);
+    if (v.code == .ok) try testing.expect(std.mem.indexOf(u8, e.result, "\"passes\":{\"encode\":") != null);
+    const heavy: abi.Request = .{
+        .body = .of("{\"prompt\":\"x\",\"width\":64,\"height\":64,\"dit_streaming\":true,\"admission_only\":true,\"latent_upscale\":{\"factor\":2},\"latent_init_path\":\"/tmp/no_h3_init.safetensors\"}"),
+        .machine = &m,
+        .dir = &dir,
+        .message = .{ .ptr = &buf, .cap = buf.len, .len = &len },
+    };
+    len = 0;
+    const refused = table.step(pack.engine, &heavy, &.{ .ctx = null, .report = Quiet.report, .boundary = Quiet.boundary });
+    try testing.expect(refused.code == .unsupported);
+    try testing.expect(std.mem.indexOf(u8, refused.why.slice(), "admission_only does not load weights") != null);
+}
+
+test "minimax_h3 plugin: admission_only refuses encode and upscale before any sidecar is written" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var pack = try MediaPack.open(arena.allocator());
+    defer pack.close();
+    const dir = pack.mem.packDir();
+    const m: abi.Machine = .{ .ram_total = 64 << 30, .ram_available = 64 << 30 };
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const encode_out = "/tmp/h3-admission-encode-should-not-exist.safetensors";
+    const up_out = "/tmp/h3-admission-upscale-should-not-exist.safetensors";
+    std.Io.Dir.deleteFileAbsolute(io, encode_out) catch {};
+    std.Io.Dir.deleteFileAbsolute(io, up_out) catch {};
+    var buf: [512]u8 = undefined;
+    var len: usize = 0;
+    const Quiet = struct {
+        fn report(_: ?*anyopaque, _: abi.Str, _: u32, _: u32) callconv(.c) void {}
+        fn boundary(_: ?*anyopaque) callconv(.c) bool {
+            return false;
+        }
+    };
+    const cases = [_][]const u8{
+        "{\"admission_only\":true,\"dit_streaming\":true,\"encode_only\":true,\"width\":64,\"height\":64,\"latent_out\":\"/tmp/h3-admission-encode-should-not-exist.safetensors\",\"video_frames\":[\"QQ==\",\"QQ==\",\"QQ==\",\"QQ==\",\"QQ==\"]}",
+        "{\"admission_only\":true,\"dit_streaming\":true,\"refine\":false,\"width\":64,\"height\":64,\"latent_init_path\":\"/tmp/no_h3_init.safetensors\",\"latent_out\":\"/tmp/h3-admission-upscale-should-not-exist.safetensors\",\"latent_upscale\":{\"factor\":2}}",
+    };
+    for (cases) |body| {
+        len = 0;
+        const req: abi.Request = .{
+            .body = .of(body),
+            .machine = &m,
+            .dir = &dir,
+            .message = .{ .ptr = &buf, .cap = buf.len, .len = &len },
+        };
+        const v = table.step(pack.engine, &req, &.{ .ctx = null, .report = Quiet.report, .boundary = Quiet.boundary });
+        try testing.expect(v.code == .unsupported);
+        try testing.expect(std.mem.indexOf(u8, v.why.slice(), "admission_only does not load weights") != null);
+    }
+    try testing.expectError(error.FileNotFound, std.Io.Dir.openFileAbsolute(io, encode_out, .{}));
+    try testing.expectError(error.FileNotFound, std.Io.Dir.openFileAbsolute(io, up_out, .{}));
+}
+
+test "minimax_h3 plugin: dit_streaming refuses a reference the bill cannot price" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var pack = try MediaPack.open(arena.allocator());
+    defer pack.close();
+    const dir = pack.mem.packDir();
+    const m: abi.Machine = .{ .ram_total = 64 << 30, .ram_available = 64 << 30 };
+    var buf: [512]u8 = undefined;
+    var len: usize = 0;
+    const Quiet = struct {
+        fn report(_: ?*anyopaque, _: abi.Str, _: u32, _: u32) callconv(.c) void {}
+        fn boundary(_: ?*anyopaque) callconv(.c) bool {
+            return false;
+        }
+    };
+    const req: abi.Request = .{
+        .body = .of("{\"prompt\":\"x\",\"width\":64,\"height\":64,\"num_frames\":5,\"dit_streaming\":true,\"ref_images\":[\"QUJD\"]}"),
+        .machine = &m,
+        .dir = &dir,
+        .message = .{ .ptr = &buf, .cap = buf.len, .len = &len },
+    };
+    const v = table.step(pack.engine, &req, &.{ .ctx = null, .report = Quiet.report, .boundary = Quiet.boundary });
+    try testing.expect(v.code == .unsupported);
+    try testing.expect(std.mem.indexOf(u8, v.why.slice(), "dit_streaming cannot price reference") != null);
 }
 
 test "minimax_h3 plugin: a reference the server cannot use is refused by name, never dropped" {
