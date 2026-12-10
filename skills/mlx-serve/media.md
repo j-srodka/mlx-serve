@@ -307,6 +307,25 @@ upscales in one pass with the upscaler's temporal chunks spanning the joins. The
 audio latent is copied through. Response: `{"latent_out", "latent_t", "width",
 "height"}`. Pins, refs, keyframes, schedules and chains are refused by name.
 
+### MiniMax H3: weight streaming and token reduction
+
+Two H3 request options trade speed for memory. `GET /health` `"dit_streaming":true`
+and `"token_reduction":true` advertise **binary support only** — not the selected
+pack, the launch configuration, the rest of the request, or a memory fit.
+
+`dit_streaming` streams the DiT's weights from disk block by block (weight
+streaming, NOT HTTP/SSE streaming). It is refused with `chain_windows` > 1, with
+any of `ref_images` / `ref_videos` / `ref_audios` / `ref_mod_paths`, with w8a8
+int8 DiT weights (`--w8a8`), on VSA (FastH3 Omni) packs, on factored two-time
+packs, on a checkpoint layout it cannot plan (affine-quantized 8-bit blocks only),
+on a text encoder whose head width is not 128, and on a prompt over 4096 tokens.
+
+`token_reduction` is refused at 256x256 (8x8 tokens), on a model with at most 40
+blocks, with the effective fast recipe (`fast` omitted on an ordinary render
+enables it; turbo / PDD / two-time / audio-only count as distilled), and on a VSA
+pack. Neither refusal is a `/health` change: the flag says the binary has the
+option, the request gets a named 400 when the pack or the body cannot use it.
+
 ## 3D: `POST /v1/3d/generations`
 
 The default model is Idol (the `3d` row whose id contains `Idol`, `ddalcu/Idol-MLX-Serve-8bit`: about 3 GB on disk,

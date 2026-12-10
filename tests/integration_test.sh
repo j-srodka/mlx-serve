@@ -135,6 +135,8 @@ assert_contains "GET /health advertises latent_upscale" '"latent_upscale":' "$RE
 assert_contains "GET /health advertises refine_pins" '"refine_pins":true' "$RESP"
 assert_contains "GET /health advertises refine_refs" '"refine_refs":true' "$RESP"
 assert_contains "GET /health advertises latent_upscale_only" '"latent_upscale_only":true' "$RESP"
+assert_contains "GET /health advertises dit_streaming" '"dit_streaming":true' "$RESP"
+assert_contains "GET /health advertises token_reduction" '"token_reduction":true' "$RESP"
 echo ""
 
 # ── Test: Models ──
