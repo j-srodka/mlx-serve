@@ -6,6 +6,11 @@ const env = @import("../../env.zig");
 
 pub const FPS: u32 = 24;
 pub const AUDIO_ONLY_STEPS: u32 = 9;
+
+/// The longest prompt a STREAMED request may carry, in tokens. The streamed reserve prices this many
+/// prompt rows (the TE's causal mask and the DiT rows they become), so a longer prompt would exceed
+/// what the scheduler reserved; `generateOne` refuses it before the text encoder's weights load.
+pub const MAX_STREAM_PROMPT_TOKENS: u32 = 4096;
 pub const MAX_UNIQUE_T = 4;
 pub const AUDIO_LATENT_FPS: u32 = 40;
 /// Spatial compression: VAE 16x, then the DiT's 2x2 patch → 32x effective.

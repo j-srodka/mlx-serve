@@ -72,10 +72,23 @@ pub const State = struct {
                 const r1 = try mlxSliceRows(h.*, @intCast(se), @intCast(se + 1), s);
                 defer _ = mlx.mlx_array_free(r1);
                 const avg = try mlxRowAvg(r0, r1, s);
-                try baseline_parts.append(a, try mlxContig(avg, s));
+                // The baseline entry owns its own contiguous copy; `avg` is the reduced row and is
+                // owned here until it lands in `reduced_parts`, so a failed append releases both.
+                const base_row = mlxContig(avg, s) catch |e| {
+                    _ = mlx.mlx_array_free(avg);
+                    return e;
+                };
+                baseline_parts.append(a, base_row) catch |e| {
+                    _ = mlx.mlx_array_free(base_row);
+                    _ = mlx.mlx_array_free(avg);
+                    return e;
+                };
                 break :blk avg;
             };
-            try reduced_parts.append(a, row);
+            reduced_parts.append(a, row) catch |e| {
+                _ = mlx.mlx_array_free(row);
+                return e;
+            };
         }
         const new_h = try mlxConcat(reduced_parts.items, 0, s);
         _ = mlx.mlx_array_free(h.*);
@@ -108,7 +121,10 @@ pub const State = struct {
                 // delta first (257 → 256) shifts the restored pair.
                 break :blk try mlxRestoreRow(orig_row, pred, base_row, s);
             };
-            try out_parts.append(a, restored);
+            out_parts.append(a, restored) catch |e| {
+                _ = mlx.mlx_array_free(restored);
+                return e;
+            };
         }
         const full = try mlxConcat(out_parts.items, 0, s);
         _ = mlx.mlx_array_free(h.*);
@@ -117,11 +133,15 @@ pub const State = struct {
     }
 };
 
-pub fn tokenReductionRefusal(width: u32, height: u32, layers: ?u32, fast: bool) ?[]const u8 {
+/// The reduced domain restores before block 40, so a model needs MORE blocks than that; a
+/// request cannot ask for a different depth (the body's `layers` never selects blocks).
+pub const MIN_STACK_BLOCKS: u32 = 40;
+
+pub fn tokenReductionRefusal(width: u32, height: u32, blocks: u32, fast: bool) ?[]const u8 {
     const tw = width / 32;
     const th = height / 32;
     if (tw == 8 and th == 8) return "token_reduction is refused at 256x256 (8x8 tokens)";
-    if (layers) |l| if (l <= 40) return "token_reduction with layers at or below 40 is refused";
+    if (blocks <= MIN_STACK_BLOCKS) return "token_reduction needs a model with more than 40 blocks";
     if (fast) return "token_reduction cannot be combined with fast: true";
     return null;
 }
@@ -291,11 +311,15 @@ fn mlxRestoreRow(orig: mlx.mlx_array, pred: mlx.mlx_array, base: mlx.mlx_array, 
 
 const testing = std.testing;
 
-test "token reduction refusal at 256² and layers 40" {
-    try testing.expect(tokenReductionRefusal(256, 256, null, false) != null);
+test "token reduction refusal reads the CHECKPOINT's depth, not a body field" {
+    try testing.expect(tokenReductionRefusal(256, 256, 50, false) != null);
+    // A shallow model is refused with nothing in the request to say so.
     try testing.expect(tokenReductionRefusal(864, 480, 40, false) != null);
-    try testing.expect(tokenReductionRefusal(864, 480, null, false) == null);
-    try testing.expect(tokenReductionRefusal(864, 480, 45, false) == null);
+    try testing.expect(tokenReductionRefusal(864, 480, 4, false) != null);
+    try testing.expectEqualStrings("token_reduction needs a model with more than 40 blocks", tokenReductionRefusal(864, 480, 1, false).?);
+    try testing.expect(tokenReductionRefusal(864, 480, 50, false) == null);
+    try testing.expect(tokenReductionRefusal(864, 480, 41, false) == null);
+    try testing.expect(tokenReductionRefusal(864, 480, 50, true) != null);
 }
 
 test "token reduction odd width columns" {
@@ -525,6 +549,48 @@ test "token reduction spatial gradient pools on its own axis and restores" {
 test "token reduction restore adds each reduced row's own delta" {
     const small: Grid = .{ .prefix = 3, .latent_t = 2, .spatial_h = 2, .spatial_w = 3, .kdim = 2 };
     try expectGradientRoundTrip(small, true);
+}
+
+test "token reduction pool and restore leave the caller's array in place when a list insert fails" {
+    // `enterAfterBlock3`/`leaveBeforeRestore` build their parts in allocator lists. A failed append
+    // must not half-enter the state or hand back a freed array: the row handles are owned by the
+    // scope until the list takes them, and `h.*` is replaced only once every append succeeded.
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const prefix: u32 = 2;
+    const spatial_w: u32 = 3;
+    var plan = (try planFromLayout(testing.allocator, .{
+        .seq_len = prefix + 3,
+        .video_target_start = prefix,
+        .video_rows = 3,
+        .latent_t = 1,
+        .latent_h = 2,
+        .latent_w = spatial_w * 2,
+    })) orelse return error.TestExpectedError;
+    defer plan.deinit(testing.allocator);
+
+    // Fail every allocator index in turn: each append point gets its turn to fail.
+    var fails: usize = 0;
+    var index: usize = 0;
+    while (index < 24) : (index += 1) {
+        var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = index });
+        const fa = failing.allocator();
+        var hbuf = [_]f32{ 1, 1, 3, 3, 10, 10, 20, 20, 30, 30 };
+        var h = mlx.mlx_array_new_data(&hbuf, &[_]c_int{ 5, 2 }, 2, .float32);
+        defer _ = mlx.mlx_array_free(h);
+        var st: State = .{};
+        defer st.deinit();
+        if (st.enterAfterBlock3(&h, &plan, fa, s)) |_| continue else |_| {}
+        fails += 1;
+        // Nothing was entered, the input is untouched, and a retry on a good allocator works.
+        try testing.expect(!st.paired);
+        try testing.expectEqual(@as(c_int, 5), mlx.getShape(h)[0]);
+        var retry: State = .{};
+        defer retry.deinit();
+        try retry.enterAfterBlock3(&h, &plan, testing.allocator, s);
+        try testing.expectEqual(@as(u32, plan.reduced_rows), @as(u32, @intCast(mlx.getShape(h)[0])));
+    }
+    try testing.expect(fails > 0);
 }
 
 test "token reduction bf16 restore rounds the sum once" {

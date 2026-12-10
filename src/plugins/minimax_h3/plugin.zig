@@ -624,6 +624,11 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     const dir = req.dir orelse return Verdict.refuse(.failed, "minimax_h3: the host gave no pack dir");
     var b = job.Body.parse(gpa, req.body.slice()) orelse return bad("invalid JSON body");
     defer b.deinit();
+    // Streamed weights are priced for ONE window: `generateChain` retains every earlier window's
+    // evaluated pixels and audio while the next one runs, and the shared estimate has no term for
+    // them. Refused first — before the preflight, any header walk, weight load or conditioning pass.
+    if (b.flag("dit_streaming") and u32Field(&b, "chain_windows", 1) > 1)
+        return Verdict.named(.unsupported, "dit_streaming does not support chained windows (chain_windows > 1): send one window per request");
     // Before encode_only and refine:false. Both of those load weights and write a sidecar.
     if (b.flag("admission_only")) {
         if (!b.flag("dit_streaming")) return bad("admission_only requires dit_streaming");
@@ -720,7 +725,9 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     const fast_for_tr: ?bool = if (b.get("fast")) |v| (if (v == .bool) v.bool else null) else null;
     const speed_for_tr = h3.resolveSpeed(fast_for_tr, distilled_for_speed);
     if (token_reduction) {
-        if (tr_mod.tokenReductionRefusal(width, height, layers, speed_for_tr.bcast_k > 0 or speed_for_tr.step_cache > 0)) |msg|
+        // The reduced domain's restore seam sits at block 40, so the CHECKPOINT's own block count
+        // decides whether the flag is legal — a request cannot say how deep the model is.
+        if (tr_mod.tokenReductionRefusal(width, height, e.geometry.dit.num_layers, speed_for_tr.bcast_k > 0 or speed_for_tr.step_cache > 0)) |msg|
             return Verdict.named(.unsupported, msg);
         if (e.vsa != null)
             return Verdict.named(.unsupported, "token_reduction cannot be combined with VSA sparse attention");
@@ -894,7 +901,11 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
         for (refs.items, 0..) |m, i| ref_blocks_buf[i] = h3.refBlockFor(m.ref);
         break :blk ref_blocks_buf[0..refs.items.len];
     };
+    // The streamed estimate carries the prompt's ceiling rows: a prompt is at most
+    // MAX_STREAM_PROMPT_TOKENS tokens (refused above, before the text encoder loads), and those rows
+    // live in the DiT sequence and its attention cache for every step.
     const rows = config.requestRows(width, height, shape.frame_count, @intCast(kfs.n)) + h3.refCondRows(ref_blocks);
+    const stream_rows = rows + h3.MAX_STREAM_PROMPT_TOKENS;
     const activations = config.activationBytes(rows, bcast_row);
     if (dit_streaming) _ = e.resident.release();
     const mem = memNow(req);
@@ -931,7 +942,7 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
                 .num_layers = e.geometry.dit.num_layers,
                 .hidden_size = e.geometry.dit.hidden_size,
                 .steps = if (refine_sigmas) |rs| @max(steps, @as(u32, @intCast(rs.len - 1))) else steps,
-                .rows = rows,
+                .rows = stream_rows,
                 .width = width,
                 .height = height,
                 .frames = shape.frame_count,
@@ -1219,6 +1230,8 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
         .layers = layers,
     }, job.progressOf(progress), s) catch |err| return switch (err) {
         error.Cancelled => job.client_left,
+        // The streamed reserve prices a documented prompt ceiling; a longer prompt is refused by name.
+        error.StreamPromptTooLong => bad(h3.stream_prompt_refusal),
         // The LoRA failures are the user's to fix, each with its own remedy.
         error.LoraNoMatch => bad("a LoRA has no modules matching MiniMax-H3's DiT — wrong architecture for this adapter?"),
         error.BadLoraPath => bad("'lora_paths' must be absolute paths to .safetensors files"),
@@ -1763,7 +1776,7 @@ test "minimax_h3 plugin: a seeded clip on the tiny pack is deterministic JSON me
 
         .{ "{\"prompt\":\"x\",\"width\":70}", "width and height must be multiples of 32" },
         .{ "{\"prompt\":\"x\",\"token_reduction\":true}", "token_reduction is refused at 256x256 (8x8 tokens)" },
-        .{ "{\"prompt\":\"x\",\"width\":864,\"height\":480,\"token_reduction\":true}", "token_reduction cannot be combined with fast: true" },
+        .{ "{\"prompt\":\"x\",\"width\":864,\"height\":480,\"token_reduction\":true}", "token_reduction needs a model with more than 40 blocks" },
         .{ "{\"prompt\":\"x\",\"steps\":0}", "'steps' must be in [1,100]" },
         .{ "{\"prompt\":\"x\",\"chain_windows\":7}", "chain_windows must be 1-6" },
         .{ "{\"prompt\":\"x\",\"latent_prefix_frames\":22,\"chain_windows\":1}", "latent_prefix_frames requires chain_windows > 1" },
@@ -1800,6 +1813,30 @@ test "minimax_h3 plugin: a seeded clip on the tiny pack is deterministic JSON me
         try testing.expectEqualStrings("'" ++ field ++ "' is not supported with 'encode_only'", (try pack.run(body)).refused.why.slice());
     }
 
+}
+
+test "minimax_h3 plugin: a streamed chain is refused by name" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var pack = try MediaPack.open(arena.allocator());
+    defer pack.close();
+    // The shared estimate prices ONE window; `generateChain` keeps every earlier window's
+    // evaluated pixels and audio alive while the next one runs.
+    const chain = try pack.run("{\"prompt\":\"x\",\"dit_streaming\":true,\"chain_windows\":2,\"width\":64,\"height\":64,\"num_frames\":5}");
+    try testing.expect(chain == .refused);
+    try testing.expectEqualStrings("dit_streaming does not support chained windows (chain_windows > 1): send one window per request", chain.refused.why.slice());
+}
+
+test "minimax_h3 plugin: token reduction is refused on a shallow model by name" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var pack = try MediaPack.open(arena.allocator());
+    defer pack.close();
+    // This pack's DiT has ONE block and the request omits 'layers': the depth comes from the
+    // checkpoint, never from the body.
+    const shallow = try pack.run("{\"prompt\":\"x\",\"token_reduction\":true,\"width\":864,\"height\":480,\"fast\":false,\"num_frames\":5}");
+    try testing.expect(shallow == .refused);
+    try testing.expectEqualStrings("token_reduction needs a model with more than 40 blocks", shallow.refused.why.slice());
 }
 
 test "minimax_h3 plugin: short sidecar pins without refine are refused before weights load" {

@@ -2652,6 +2652,13 @@ pub const Model = struct {
         m.ane_eng = null;
         m.ane_rest = &.{};
         m.dit_streamer = null;
+        // Every optional feature is OFF until a request turns it on. `m` is an `undefined` aggregate,
+        // so the `= null` declarations on these fields do not initialize them: a caller that never
+        // passes through `generateOne` (a cluster worker's `calibrate`, the direct-forward parity
+        // test) would read whatever the stack held — and `runBlocks` treats a non-null pair as the
+        // reduced domain.
+        m.tr_denoise = null;
+        m.tr_plan = null;
 
         const f32t = mlx.mlx_dtype.float32;
         // These stay fp32 because the CHECKPOINT stores them fp32 — the patch
@@ -3591,10 +3598,16 @@ pub const TextEncoder = struct {
 
     pub fn load(allocator: std.mem.Allocator, w: *const Weights, cfg: TeConfig, dt: mlx.mlx_dtype, s: S) !TextEncoder {
         var self = try loadEmbedOnly(allocator, w, cfg, dt, s);
+        // `loadEmbedOnly` disarms its own cleanup when it returns; from here this scope owns the
+        // embedding, and a layer that fails to load takes it (and every layer already built) with it.
+        errdefer _ = mlx.mlx_array_free(self.embed_table);
         self.layers = try allocator.alloc(TeLayerW, cfg.layers);
         errdefer allocator.free(self.layers);
+        var built: usize = 0;
+        errdefer for (self.layers[0..built]) |*l| l.deinit();
         for (0..cfg.layers) |i| {
             self.layers[i] = try loadLayer(allocator, w, @intCast(i), cfg, dt, s);
+            built = i + 1;
         }
         return self;
     }
@@ -3766,7 +3779,13 @@ pub const TextEncoder = struct {
         const flat = if (pieces.items.len == 1) try contig(pieces.items[0], s) else try concat(pieces.items, 0, s);
         defer _ = mlx.mlx_array_free(flat);
         var x = try reshape(flat, &[_]c_int{ 1, seq, cfg.hidden }, s);
-        errdefer _ = mlx.mlx_array_free(x);
+        // `forwardLmStack` OWNS its input for the whole call, success or failure: it frees whatever
+        // handle it holds when any layer fails. So this scope's cleanup is disarmed across the call
+        // and re-armed only once the stack hands a handle back.
+        var own_x = true;
+        errdefer if (own_x) {
+            _ = mlx.mlx_array_free(x);
+        };
 
         // 3. Positions: plain 1-D when text-only, interleaved mRoPE otherwise.
         const positions = try h3v.mropePositions(allocator, seq_u, spans.items);
@@ -3776,9 +3795,12 @@ pub const TextEncoder = struct {
         const mask = try causalMask(seq, self.dtype, s);
         defer _ = mlx.mlx_array_free(mask);
 
+        own_x = false;
         x = try self.forwardLmStack(allocator, te_path, x, mask, rope, seq, seq_u, spans.items, ds_blocks.items, s);
+        own_x = true;
         const out = try reshape(x, &[_]c_int{ seq, cfg.hidden }, s);
         _ = mlx.mlx_array_free(x);
+        own_x = false;
         errdefer _ = mlx.mlx_array_free(out);
         return .{
             .allocator = allocator,
@@ -3800,7 +3822,12 @@ pub const TextEncoder = struct {
         ds_blocks: []const [3]mlx.mlx_array,
         s: S,
     ) !mlx.mlx_array {
+        // Takes OWNERSHIP of `x` (and of every handle it produces along the way): the caller must not
+        // free the input after this call. Whatever `h` holds when a layer fails is freed exactly
+        // once, here — a failure after the first layer would otherwise free the caller's already
+        // released input again and leak the replacement.
         var h = x;
+        errdefer _ = mlx.mlx_array_free(h);
         for (0..self.cfg.layers) |li| {
             const nx = if (te_path) |path| blk: {
                 te_stream_mod.setFilter(.{ .retain_layer = @intCast(li), .skip_vision = true });
@@ -3812,7 +3839,10 @@ pub const TextEncoder = struct {
                 const y = try self.layerForward(&layer, h, mask, rope, seq, s);
                 // The layer graph still names this layer's weights. Eval before the
                 // next load so only one layer is live.
-                try mlx.check(mlx.mlx_array_eval(y));
+                mlx.check(mlx.mlx_array_eval(y)) catch |e| {
+                    _ = mlx.mlx_array_free(y);
+                    return e;
+                };
                 break :blk y;
             } else try self.layerForward(&self.layers[li], h, mask, rope, seq, s);
             _ = mlx.mlx_array_free(h);
@@ -5231,6 +5261,15 @@ pub const MaskHold = enum {
 /// Re-voice: hold the init picture, denoise audio on a fixed 9-step schedule (`/health`).
 pub const audio_only_supported = true;
 pub const AUDIO_ONLY_STEPS = geometry.AUDIO_ONLY_STEPS;
+pub const MAX_STREAM_PROMPT_TOKENS = geometry.MAX_STREAM_PROMPT_TOKENS;
+
+/// The named refusal for a streamed prompt past `MAX_STREAM_PROMPT_TOKENS`; the streamed reserve
+/// prices exactly that many rows, so anything longer is over-budget by construction.
+pub const stream_prompt_refusal = "a streamed request refuses a prompt longer than 4096 tokens: shorten the prompt, or send the request unstreamed";
+
+pub fn streamPromptRefusal(tokens: usize) bool {
+    return tokens > MAX_STREAM_PROMPT_TOKENS;
+}
 
 pub const AudioHoldRange = struct {
     start: u32,
@@ -5982,6 +6021,9 @@ fn generateOne(
     defer allocator.free(ids);
     for (ids_u32, 0..) |v, i| ids[i] = @intCast(v);
     log.info("[minimax-h3] prompt -> {d} tokens ({d} ms)\n", .{ ids.len, phase_timer.lapMs() });
+    // The streamed reserve prices MAX_STREAM_PROMPT_TOKENS rows of prompt; a longer prompt would
+    // exceed it at the TE's mask and in the DiT's rows. Refused HERE, before any TE weight loads.
+    if (req.dit_streaming and streamPromptRefusal(ids.len)) return error.StreamPromptTooLong;
 
     // ── 1.5 keyframes + ref2va references -> condition rows (both encoders
     //       loaded and FREED before the text encoder, keeping the staged
@@ -6688,6 +6730,10 @@ fn generateOne(
 
         var tr_plan_owned: ?tr_mod.Plan = null;
         if (req.token_reduction) {
+            // Defensive: the reduced domain restores at block 40 on the first half of the
+            // schedule. A shorter stack would leave the block loop reduced and hand the final
+            // heads the wrong layout, so it is refused here too, not only in the request gate.
+            if (model.blocks.len <= tr_mod.MIN_STACK_BLOCKS) return error.TokenReductionDepth;
             if (model.split != null) return error.TokenReductionWithSplit;
             if (vsa_plan != null) return error.TokenReductionWithVsa;
             const lin = layout.tokenReductionLayoutInput() orelse return error.TokenReductionLayout;
@@ -7553,6 +7599,252 @@ fn jsonU32(v: std.json.Value) u32 {
     };
 }
 
+test "minimax h3: a freshly loaded model starts with token reduction off, and runs blocks that way" {
+    // `Model` is built from an `undefined` aggregate, so a field's `= null` declaration is not an
+    // initializer: every optional feature has to be set in `loadInner`. The cluster worker
+    // calibrates a freshly loaded model, and the direct-forward parity test calls `forward`, both
+    // without passing through `generateOne` — so a garbage `tr_denoise`/`tr_plan` reaches
+    // `runBlocks`, which takes the reduced domain whenever both are non-null.
+    const a = testing.allocator;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    // The conformance fixture's toy geometry: partial RoPE needs rotDim() < attention_head_dim.
+    const cfg = Config{
+        .hidden_size = 64,
+        .num_layers = 1,
+        .token_refiner_num_layers = 0,
+        .num_attention_heads = 2,
+        .attention_head_dim = 32,
+        .ffn_hidden_size = 64,
+        .latents_dim = 4,
+        .text_dim = 64,
+        .timestep_input_dim = 32,
+        .time_embed_hidden_size = 64,
+        .time_embed_dim = 32,
+        .rope_inv_freq_len = 4,
+    };
+    var w = try toyDitWeights(a, cfg, s);
+    defer w.deinit();
+    var m = try Model.load(a, &w, cfg, mlx.mlx_dtype.bfloat16, s);
+    defer m.deinit();
+    try testing.expectEqual(@as(?*const tr_mod.Plan, null), m.tr_plan);
+    try testing.expect(m.tr_denoise == null);
+
+    // The same direct path `cluster.calibrate` takes, on the freshly loaded model.
+    const rows: c_int = 8;
+    var h = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(h);
+    try mlx.check(mlx.mlx_ones(&h, &[_]c_int{ rows, @intCast(cfg.hidden_size) }, 2, m.dtype, s));
+    const t_emb = try m.timeEmbedAs(&.{TimePair.same(500.0)}, s);
+    defer _ = mlx.mlx_array_free(t_emb);
+    var rope: RopeTables = .{ .cos = mlx.mlx_array_new(), .sin = mlx.mlx_array_new() };
+    defer rope.deinit();
+    const half = cfg.rotDim() / 2;
+    try mlx.check(mlx.mlx_ones(&rope.cos, &[_]c_int{ 1, rows, 1, @intCast(half) }, 4, m.dtype, s));
+    try mlx.check(mlx.mlx_zeros(&rope.sin, &[_]c_int{ 1, rows, 1, @intCast(half) }, 4, m.dtype, s));
+    const runs = [_]ModRun{.{ .start = 0, .end = @intCast(rows), .mod_row = 0 }};
+    try m.runBlocks(&h, t_emb, .{ .ctx = null }, &runs, rope, null, null, true, s);
+    try mlx.check(mlx.mlx_array_eval(h));
+}
+
+/// A whole toy DiT as a weight map: dense 2-D linears, 1-D norms, no audio stream. Enough to run
+/// `loadInner` end to end without a checkpoint on disk.
+fn toyDitWeights(a: std.mem.Allocator, cfg: Config, s: S) !Weights {
+    var w = Weights.init(a);
+    errdefer w.deinit();
+    const bf16 = mlx.mlx_dtype.bfloat16;
+    const f32t = mlx.mlx_dtype.float32;
+    const H: c_int = @intCast(cfg.hidden_size);
+    const inner: c_int = @intCast(cfg.innerDim());
+    const hd: c_int = @intCast(cfg.attention_head_dim);
+    const ffn: c_int = @intCast(cfg.ffn_hidden_size);
+    const ted: c_int = @intCast(cfg.time_embed_dim);
+    const text: c_int = @intCast(cfg.text_dim);
+    const tip: c_int = @intCast(cfg.timestep_input_dim);
+    const teh: c_int = @intCast(cfg.time_embed_hidden_size);
+    const patch: c_int = @intCast(cfg.videoPatchDim());
+    try toyPut(&w, a, s, "video_patch_proj.weight", &.{ H, patch }, f32t);
+    try toyPut(&w, a, s, "video_patch_proj.bias", &.{H}, f32t);
+    try toyPut(&w, a, s, "condition_proj.weight", &.{ H, text }, bf16);
+    try toyPut(&w, a, s, "condition_proj.bias", &.{H}, bf16);
+    try toyPut(&w, a, s, "time_embedder.proj_in.weight", &.{ H, tip }, f32t);
+    try toyPut(&w, a, s, "time_embedder.proj_in.bias", &.{H}, f32t);
+    try toyPut(&w, a, s, "time_embedder.proj_out.weight", &.{ ted, teh }, f32t);
+    try toyPut(&w, a, s, "time_embedder.proj_out.bias", &.{ted}, f32t);
+    try toyPut(&w, a, s, "rope.inv_freq", &.{@intCast(cfg.rope_inv_freq_len)}, f32t);
+    inline for (.{ "blocks.0", "token_refiner.blocks.0" }) |p| {
+        try toyPut(&w, a, s, p ++ ".attn.qkv_proj.weight", &.{ 3 * inner, H }, bf16);
+        try toyPut(&w, a, s, p ++ ".attn.q_norm.weight", &.{hd}, bf16);
+        try toyPut(&w, a, s, p ++ ".attn.k_norm.weight", &.{hd}, bf16);
+        try toyPut(&w, a, s, p ++ ".attn.out_proj.weight", &.{ H, inner }, bf16);
+        try toyPut(&w, a, s, p ++ ".mlp.fc1.weight", &.{ 2 * ffn, H }, bf16);
+        try toyPut(&w, a, s, p ++ ".mlp.fc2.weight", &.{ H, ffn }, bf16);
+        try toyPut(&w, a, s, p ++ ".norm1.weight", &.{H}, bf16);
+        try toyPut(&w, a, s, p ++ ".norm2.weight", &.{H}, bf16);
+    }
+    try toyPut(&w, a, s, "blocks.0.adaln_proj.linear.weight", &.{ 18 * H, ted }, bf16);
+    try toyPut(&w, a, s, "blocks.0.adaln_proj.linear.bias", &.{18 * H}, bf16);
+    try toyPut(&w, a, s, "token_refiner.final_norm.weight", &.{H}, bf16);
+    try toyPut(&w, a, s, "final_layer.adaln_proj.linear.weight", &.{ 2 * H, ted }, bf16);
+    try toyPut(&w, a, s, "final_layer.adaln_proj.linear.bias", &.{2 * H}, bf16);
+    try toyPut(&w, a, s, "final_layer.norm.weight", &.{H}, bf16);
+    try toyPut(&w, a, s, "final_layer.video_out.weight", &.{ patch, H }, f32t);
+    try toyPut(&w, a, s, "final_layer.video_out.bias", &.{patch}, f32t);
+    return w;
+}
+
+fn toyPut(w: *Weights, a: std.mem.Allocator, s: S, name: []const u8, shape: []const c_int, dt: mlx.mlx_dtype) !void {
+    var arr = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(arr);
+    try mlx.check(mlx.mlx_zeros(&arr, shape.ptr, @intCast(shape.len), dt, s));
+    try w.map.put(try a.dupe(u8, name), arr);
+}
+
+test "minimax h3: a text-encoder stack failure frees the handle it holds exactly once" {
+    // Walk every error path of the extracted LM stack with the repo's fault injector: `fault.arm(k)`
+    // makes the k-th checked mlx-c call report failure, so a later-layer failure can be forced
+    // without patching the stack. Before the ownership contract the caller's errdefer freed the input
+    // the helper had already released after layer 0 (a double free) while the helper leaked the
+    // handle it was holding (which the streamed stack has already evaluated).
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const cfg = TeConfig{ .hidden = 64, .heads = 2, .kv_heads = 1, .head_dim = 32, .intermediate = 128, .layers = 2 };
+    const dt = mlx.mlx_dtype.bfloat16;
+
+    // One two-layer text encoder on disk: the streamed stack loads its layers from the same file.
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var tensors = try toyTeTensors(aa, cfg);
+    try td.dir.writeFile(io, .{ .sub_path = "text_encoder.safetensors", .data = try tensors.bytes() });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = path_buf[0..try td.dir.realPath(io, &path_buf)];
+    const path_file = try std.fmt.allocPrint(aa, "{s}/text_encoder.safetensors", .{dir_path});
+
+    var w = try model_mod.loadWeightsSingleFile(a, path_file);
+    defer w.deinit();
+    var full = try TextEncoder.load(a, &w, cfg, dt, s);
+    defer full.deinit();
+    var embed_only = try TextEncoder.loadEmbedOnly(a, &w, cfg, dt, s);
+    defer embed_only.deinit();
+
+    const counts = try sweepTeStackFailures(&full, &embed_only, path_file, a, s);
+    // Both stacks were walked past their first layer — where the ownership disagreement began.
+    try testing.expect(counts.ordinary > 2 and counts.streamed > 2);
+}
+
+const SweepCounts = struct { ordinary: usize = 0, streamed: usize = 0 };
+
+test "minimax h3: a text-encoder layer that fails to load takes the embedding and the built layers with it" {
+    // `loadEmbedOnly` disarms its own embedding cleanup when it returns, so the caller owns that
+    // handle; a layer that fails to load must release it and the layers already built. MLX has no
+    // handle counter, so this pins the error path and the Zig allocation (all the fault-injected
+    // iterations run under the testing allocator).
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const cfg = TeConfig{ .hidden = 64, .heads = 2, .kv_heads = 1, .head_dim = 32, .intermediate = 128, .layers = 2 };
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var tensors = try toyTeTensors(aa, cfg);
+    try td.dir.writeFile(io, .{ .sub_path = "text_encoder.safetensors", .data = try tensors.bytes() });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = path_buf[0..try td.dir.realPath(io, &path_buf)];
+    const path_file = try std.fmt.allocPrint(aa, "{s}/text_encoder.safetensors", .{dir_path});
+    var w = try model_mod.loadWeightsSingleFile(a, path_file);
+    defer w.deinit();
+
+    var failures: usize = 0;
+    var k: u64 = 1;
+    while (k < 4000) : (k += 1) {
+        mlx.fault.arm(k);
+        const r = TextEncoder.load(a, &w, cfg, mlx.mlx_dtype.bfloat16, s);
+        const fired = mlx.fault.didFire();
+        mlx.fault.disarm();
+        if (r) |te| {
+            var t = te;
+            t.deinit();
+        } else |err| {
+            try testing.expectEqual(error.MlxError, err);
+            failures += 1;
+        }
+        if (!fired) break;
+    }
+    // A failure inside the layer loop is what this covers; the embedding is loaded before it.
+    try testing.expect(failures > 2);
+}
+
+fn sweepTeStackFailures(full: *TextEncoder, embed_only: *TextEncoder, path_file: []const u8, alloc: std.mem.Allocator, s: S) !SweepCounts {
+    const ids = [_]i32{ 65, 66, 67, 68 };
+    const items = [_]PresentItem{.{ .text = &ids }};
+    var counts: SweepCounts = .{};
+    var k: u64 = 1;
+    while (k < 4000) : (k += 1) {
+        var fired = false;
+        mlx.fault.arm(k);
+        {
+            const r = full.encodeItems(alloc, &items, s);
+            if (mlx.fault.didFire()) {
+                fired = true;
+                counts.ordinary += 1;
+            }
+            mlx.fault.disarm();
+            if (r) |ok| {
+                var p = ok;
+                p.deinit();
+            } else |err| try testing.expectEqual(error.MlxError, err);
+        }
+        mlx.fault.arm(k);
+        {
+            const r = embed_only.encodeItemsOpt(alloc, &items, path_file, s);
+            if (mlx.fault.didFire()) {
+                fired = true;
+                counts.streamed += 1;
+            }
+            mlx.fault.disarm();
+            if (r) |ok| {
+                var p = ok;
+                p.deinit();
+            } else |err| try testing.expectEqual(error.MlxError, err);
+        }
+        // What is observable to a test is that the failing call returns its error and releases the
+        // handle it holds exactly once: the double free this sweep was written for aborts the
+        // process instead. (MLX has no handle counter, and its own buffers move by tens of bytes per
+        // new graph shape — the same order as this toy stack's handles — so a leak cannot be read out
+        // of active memory here.)
+        if (!fired) break;
+    }
+    return counts;
+}
+
+fn toyTeTensors(a: std.mem.Allocator, cfg: TeConfig) !@import("../../sdk/testing/tensors.zig").Tensors {
+    const tz = @import("../../sdk/testing/tensors.zig");
+    const H: u64 = @intCast(cfg.hidden);
+    const hd: u64 = @intCast(cfg.head_dim);
+    const inner: u64 = @intCast(cfg.heads * cfg.head_dim);
+    const inter: u64 = @intCast(cfg.intermediate);
+    var t = tz.Tensors.init(a, 7);
+    try t.rand("model.embed_tokens.weight", .{}, &.{ 260, H }, .BF16, 0.5);
+    for (0..cfg.layers) |i| {
+        const p = "model.layers.{d}.";
+        try t.fill(p ++ "input_layernorm.weight", .{i}, &.{H}, .BF16, 1);
+        try t.fill(p ++ "post_attention_layernorm.weight", .{i}, &.{H}, .BF16, 1);
+        inline for (.{ .{ "self_attn.q_proj", inner, H }, .{ "self_attn.k_proj", hd, H }, .{ "self_attn.v_proj", hd, H }, .{ "self_attn.o_proj", H, inner }, .{ "mlp.gate_proj", inter, H }, .{ "mlp.up_proj", inter, H }, .{ "mlp.down_proj", H, inter } }) |l|
+            try t.rand(p ++ l[0] ++ ".weight", .{i}, &.{ l[1], l[2] }, .BF16, 0.1);
+        try t.fill(p ++ "self_attn.q_norm.weight", .{i}, &.{hd}, .BF16, 1);
+        try t.fill(p ++ "self_attn.k_norm.weight", .{i}, &.{hd}, .BF16, 1);
+    }
+    return t;
+}
+
 // Live end-to-end generation. Env-gated like the other weight-dependent
 // oracles in this repo (DSV4_TEST_MODEL, MAGEFLOW_*), because it needs ~115 GB
 // of checkpoints staged on disk and takes minutes.
@@ -7947,6 +8239,15 @@ test "minimax h3: constants match the reference" {
     try testing.expectEqual(AUDIO_LATENT_FPS, jsonU32(c.get("AUDIO_LATENT_FPS").?));
     try testing.expectApproxEqAbs(SIGMA_SHIFT_VIDEO, jsonF64(c.get("sigma_shift_video").?), 1e-12);
     try testing.expectApproxEqAbs(SIGMA_SHIFT_AUDIO, jsonF64(c.get("sigma_shift_audio").?), 1e-12);
+}
+
+test "minimax h3: a streamed prompt past the priced ceiling is refused by name" {
+    // The streamed reserve prices MAX_STREAM_PROMPT_TOKENS rows of prompt; the step refuses above
+    // it before the text encoder loads, so no accepted prompt is over what was reserved.
+    try testing.expect(!streamPromptRefusal(0));
+    try testing.expect(!streamPromptRefusal(MAX_STREAM_PROMPT_TOKENS));
+    try testing.expect(streamPromptRefusal(MAX_STREAM_PROMPT_TOKENS + 1));
+    try testing.expect(std.mem.indexOf(u8, stream_prompt_refusal, "4096") != null);
 }
 
 test "minimax h3: frame ladder snaps up to 17k+5" {

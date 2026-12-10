@@ -261,18 +261,24 @@ pub fn billRequest(dir: *const abi.PackDir, _: *const abi.Machine, body: abi.Str
     const height = bodyU32(o, "height", 256);
     const frames = bodyU32(o, "num_frames", 56);
     const turbo = bodyFlag(o, "turbo");
+    const audio_only = bodyFlag(o, "audio_only");
     const fast: ?bool = if (o.get("fast")) |v| (if (v == .bool) v.bool else null) else null;
-    const speed = h3.resolveSpeed(fast, turbo);
+    // Execution treats audio-only as distilled: it runs the fixed nine-point audio schedule and
+    // switches the fast cache off. Billing the un-distilled recipe refuses requests that fit.
+    const speed = h3.resolveSpeed(fast, turbo or audio_only);
     const bcast_row: u64 = if (speed.bcast_k > 0) @as(u64, g.dit.num_layers) * g.dit.hidden_size * 2 else 0;
     const shape = h3.temporalShape(frames);
     // References, ref audio, and ref-mod files are refused by the step: their
     // own geometry is not knowable from this body, so they are not priced here.
-    const rows = requestRows(width, height, shape.frame_count, bodyKeyframeCount(o));
+    // The prompt's ceiling rows ARE priced: a streamed request is refused above
+    // MAX_STREAM_PROMPT_TOKENS tokens, so this is the most it can add.
+    const rows = requestRows(width, height, shape.frame_count, bodyKeyframeCount(o)) + h3.MAX_STREAM_PROMPT_TOKENS;
     var steps = std.math.clamp(bodyU32(o, "steps", if (turbo) 4 else 30), 1, 100);
     if (o.get("refine_sigmas")) |v| {
         if (v == .array and v.array.items.len > 1) steps = @max(steps, @as(u32, @intCast(v.array.items.len - 1)));
     }
-    if (bodyFlag(o, "audio_only")) steps = @max(steps, h3.AUDIO_ONLY_STEPS);
+    // Audio-only IGNORES 'steps' and 'fast': the execution path snaps to AUDIO_ONLY_STEPS.
+    if (audio_only) steps = h3.AUDIO_ONLY_STEPS;
     var lora = dir.fileBytes("turbo_lora.safetensors");
     if (!turbo) lora = 0;
     lora += bodyLoraBytes(o);
@@ -362,7 +368,8 @@ test "billRequest: dit_streaming fast bills the broadcast cache above turbo" {
     const bcast: u64 = if (speed.bcast_k > 0) @as(u64, g.dit.num_layers) * g.dit.hidden_size * 2 else 0;
     const shape = h3.temporalShape(56);
     const rows = requestRows(864, 480, shape.frame_count, 0);
-    const preflight = try streamingBudget(&dir, .{ .num_layers = g.dit.num_layers, .hidden_size = g.dit.hidden_size, .rows = rows, .width = 864, .height = 480, .frames = shape.frame_count, .bcast_row_bytes = bcast });
+    // The bill carries the prompt's ceiling rows on top of the canvas rows.
+    const preflight = try streamingBudget(&dir, .{ .num_layers = g.dit.num_layers, .hidden_size = g.dit.hidden_size, .rows = rows + h3.MAX_STREAM_PROMPT_TOKENS, .width = 864, .height = 480, .frames = shape.frame_count, .bcast_row_bytes = bcast });
     try std.testing.expectEqual(preflight.reserve_bytes, fast);
     const fractional = billRequest(&dir, &machine, abi.Str.of(
         \\{"dit_streaming":true,"fast":true,"width":864.5,"height":480,"num_frames":56}
@@ -376,6 +383,159 @@ test "billRequest: dit_streaming fast bills the broadcast cache above turbo" {
     try std.testing.expect(fractional != fast);
     try std.testing.expectEqual(fractional, huge);
     try std.testing.expect(clamped != fast);
+}
+
+test "billRequest: an audio-only request is billed at the nine-step distilled recipe execution runs" {
+    // Same fake streamed pack as above: the headers price, the payloads are never read.
+    const Cfg = struct {
+        fn exists(_: ?*anyopaque, rel: abi.Str) callconv(.c) bool {
+            const n = rel.slice();
+            return std.mem.eql(u8, n, "config.json") or std.mem.endsWith(u8, n, ".safetensors");
+        }
+        fn read(_: ?*anyopaque, rel: abi.Str, buf: [*]u8, cap: usize, len: *usize) callconv(.c) abi.Verdict {
+            if (!std.mem.eql(u8, rel.slice(), "config.json")) return abi.Verdict.refuse(.failed, "missing");
+            const src = "{}";
+            if (src.len > cap) return abi.Verdict.refuse(.too_large, "config");
+            @memcpy(buf[0..src.len], src);
+            len.* = src.len;
+            return .ok;
+        }
+        fn header(_: ?*anyopaque, rel: abi.Str, buf: [*]u8, cap: usize, len: *usize) callconv(.c) abi.Verdict {
+            const src = if (std.mem.eql(u8, rel.slice(), "text_encoder.safetensors")) "{}" else
+                \\{"blocks.0.attn.qkv_proj.weight":{"data_offsets":[0,2147483648]},"blocks.1.attn.qkv_proj.weight":{"data_offsets":[2147483648,4294967296]},"blocks.2.attn.qkv_proj.weight":{"data_offsets":[4294967296,6442450944]}}
+            ;
+            if (src.len > cap) return .refuse(.too_large, "header");
+            @memcpy(buf[0..src.len], src);
+            len.* = src.len;
+            return .ok;
+        }
+        fn list(_: ?*anyopaque, rel: abi.Str, buf: [*]u8, cap: usize, len: *usize) callconv(.c) abi.Verdict {
+            if (rel.slice().len != 0) return abi.Verdict.refuse(.failed, "no folder");
+            const names = "transformer.safetensors\x00text_encoder.safetensors\x00video_vae.safetensors\x00audio_vae.safetensors\x00";
+            if (names.len > cap) return abi.Verdict.refuse(.too_large, "list");
+            @memcpy(buf[0..names.len], names);
+            len.* = names.len;
+            return .ok;
+        }
+        fn fileBytes(_: ?*anyopaque, rel: abi.Str) callconv(.c) u64 {
+            const n = rel.slice();
+            if (std.mem.eql(u8, n, "transformer.safetensors")) return 30 << 30;
+            if (std.mem.eql(u8, n, "text_encoder.safetensors")) return 20 << 30;
+            if (std.mem.eql(u8, n, "video_vae.safetensors")) return 4 << 30;
+            if (std.mem.eql(u8, n, "audio_vae.safetensors")) return 1 << 30;
+            return 0;
+        }
+    };
+    const dir: abi.PackDir = .{
+        .ctx = null,
+        .exists = Cfg.exists,
+        .read = Cfg.read,
+        .safetensors_header = Cfg.header,
+        .list = Cfg.list,
+        .file_bytes = Cfg.fileBytes,
+    };
+    const machine: abi.Machine = .{};
+    // Execution snaps audio-only to AUDIO_ONLY_STEPS and treats it as distilled, so the fast
+    // broadcast cache is off. Billing must price that same recipe, not 30 steps with the cache.
+    const audio = billRequest(&dir, &machine, .of("{\"dit_streaming\":true,\"audio_only\":true,\"width\":864,\"height\":480,\"num_frames\":56}"));
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const g = try geometry(arena.allocator(), "{}");
+    const shape = h3.temporalShape(56);
+    const rows = requestRows(864, 480, shape.frame_count, 0);
+    const executed = try streamingBudget(&dir, .{
+        .num_layers = g.dit.num_layers,
+        .hidden_size = g.dit.hidden_size,
+        .steps = h3.AUDIO_ONLY_STEPS,
+        .rows = rows,
+        .width = 864,
+        .height = 480,
+        .frames = shape.frame_count,
+    });
+    try std.testing.expectEqual(executed.reserve_bytes, audio);
+    // And it stays under what an un-snapped 30-step fast request bills.
+    try std.testing.expect(audio < billRequest(&dir, &machine, .of("{\"dit_streaming\":true,\"fast\":true,\"width\":864,\"height\":480,\"num_frames\":56}")));
+}
+
+test "billRequest: the streamed reserve prices the prompt rows the step accepts" {
+    // The streamed step refuses a prompt longer than this many tokens, so the reserve has to
+    // carry that many prompt rows (they live in the DiT sequence and its attention cache).
+    const prompt_rows: u64 = 4096;
+    const Cfg = struct {
+        fn exists(_: ?*anyopaque, rel: abi.Str) callconv(.c) bool {
+            const n = rel.slice();
+            return std.mem.eql(u8, n, "config.json") or std.mem.endsWith(u8, n, ".safetensors");
+        }
+        fn read(_: ?*anyopaque, rel: abi.Str, buf: [*]u8, cap: usize, len: *usize) callconv(.c) abi.Verdict {
+            if (!std.mem.eql(u8, rel.slice(), "config.json")) return abi.Verdict.refuse(.failed, "missing");
+            const src = "{}";
+            if (src.len > cap) return abi.Verdict.refuse(.too_large, "config");
+            @memcpy(buf[0..src.len], src);
+            len.* = src.len;
+            return .ok;
+        }
+        fn header(_: ?*anyopaque, rel: abi.Str, buf: [*]u8, cap: usize, len: *usize) callconv(.c) abi.Verdict {
+            const src = if (std.mem.eql(u8, rel.slice(), "text_encoder.safetensors")) "{}" else
+                \\{"blocks.0.attn.qkv_proj.weight":{"data_offsets":[0,2147483648]},"blocks.1.attn.qkv_proj.weight":{"data_offsets":[2147483648,4294967296]},"blocks.2.attn.qkv_proj.weight":{"data_offsets":[4294967296,6442450944]}}
+            ;
+            if (src.len > cap) return .refuse(.too_large, "header");
+            @memcpy(buf[0..src.len], src);
+            len.* = src.len;
+            return .ok;
+        }
+        fn list(_: ?*anyopaque, rel: abi.Str, buf: [*]u8, cap: usize, len: *usize) callconv(.c) abi.Verdict {
+            if (rel.slice().len != 0) return abi.Verdict.refuse(.failed, "no folder");
+            const names = "transformer.safetensors\x00text_encoder.safetensors\x00video_vae.safetensors\x00audio_vae.safetensors\x00";
+            if (names.len > cap) return abi.Verdict.refuse(.too_large, "list");
+            @memcpy(buf[0..names.len], names);
+            len.* = names.len;
+            return .ok;
+        }
+        fn fileBytes(_: ?*anyopaque, rel: abi.Str) callconv(.c) u64 {
+            const n = rel.slice();
+            if (std.mem.eql(u8, n, "transformer.safetensors")) return 30 << 30;
+            if (std.mem.eql(u8, n, "text_encoder.safetensors")) return 20 << 30;
+            if (std.mem.eql(u8, n, "video_vae.safetensors")) return 4 << 30;
+            if (std.mem.eql(u8, n, "audio_vae.safetensors")) return 1 << 30;
+            return 0;
+        }
+    };
+    const dir: abi.PackDir = .{
+        .ctx = null,
+        .exists = Cfg.exists,
+        .read = Cfg.read,
+        .safetensors_header = Cfg.header,
+        .list = Cfg.list,
+        .file_bytes = Cfg.fileBytes,
+    };
+    const machine: abi.Machine = .{};
+    const bill = billRequest(&dir, &machine, .of("{\"dit_streaming\":true,\"fast\":true,\"width\":864,\"height\":480,\"num_frames\":56}"));
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const g = try geometry(arena.allocator(), "{}");
+    const bcast: u64 = @as(u64, g.dit.num_layers) * g.dit.hidden_size * 2;
+    const shape = h3.temporalShape(56);
+    const priced = try streamingBudget(&dir, .{
+        .num_layers = g.dit.num_layers,
+        .hidden_size = g.dit.hidden_size,
+        .rows = requestRows(864, 480, shape.frame_count, 0) + prompt_rows,
+        .width = 864,
+        .height = 480,
+        .frames = shape.frame_count,
+        .bcast_row_bytes = bcast,
+    });
+    try std.testing.expectEqual(priced.reserve_bytes, bill);
+    // The prompt rows are not free: dropping them under-prices the denoise pass.
+    const without = try streamingBudget(&dir, .{
+        .num_layers = g.dit.num_layers,
+        .hidden_size = g.dit.hidden_size,
+        .rows = requestRows(864, 480, shape.frame_count, 0),
+        .width = 864,
+        .height = 480,
+        .frames = shape.frame_count,
+        .bcast_row_bytes = bcast,
+    });
+    try std.testing.expect(without.reserve_bytes < bill);
 }
 
 test "billRequest: unreadable streamed headers never publish an unpriced reserve" {
