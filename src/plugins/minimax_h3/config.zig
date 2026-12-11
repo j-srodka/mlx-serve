@@ -376,7 +376,9 @@ fn refWavFrames32k(text: []const u8) ?u32 {
     const stride: u64 = @as(u64, channels) * (@as(u64, bits) / 8);
     if (stride == 0) return null;
     const frames_in = (base64Bytes(text) -| at) / stride;
-    const frames_out = frames_in * h3.SAMPLE_RATE / rate;
+    // `resampleLinear` floors this same product but keeps at least one frame, so a truncated payload
+    // (fewer frames than its header implies) still bills the one frame the decoder hands back.
+    const frames_out = @max(1, frames_in * h3.SAMPLE_RATE / rate);
     return @intCast(@min(frames_out, std.math.maxInt(u32)));
 }
 
