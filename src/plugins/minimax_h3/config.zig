@@ -361,6 +361,9 @@ fn refWavFrames32k(text: []const u8) ?u32 {
         const size: usize = std.mem.readInt(u32, head[pos + 4 ..][0..4], .little);
         const body = pos + 8;
         if (std.mem.eql(u8, id, "fmt ") and body + 16 <= head.len) {
+            // `wav.decode` keeps scanning and takes the LAST `fmt ` it meets; a header that repeats
+            // one is not a ceiling this bill can read, so it is not a payload it prices.
+            if (channels != 0) return null;
             channels = std.mem.readInt(u16, head[body + 2 ..][0..2], .little);
             rate = std.mem.readInt(u32, head[body + 4 ..][0..4], .little);
             bits = std.mem.readInt(u16, head[body + 14 ..][0..2], .little);
@@ -384,10 +387,11 @@ fn refWavFrames32k(text: []const u8) ?u32 {
 
 /// One `ref_mod_paths` file's meta, from its own header: a safetensors file opens with an 8-byte
 /// little-endian header length, so its latent geometry is readable without loading a tensor.
-fn refModMeta(a: std.mem.Allocator, path: []const u8) ?refmod_meta.Meta {
+fn refModMeta(a: std.mem.Allocator, path: []const u8, bytes: *u64) ?refmod_meta.Meta {
     const io = std.Io.Threaded.global_single_threaded.io();
     const f = std.Io.Dir.openFileAbsolute(io, path, .{}) catch return null;
     defer f.close(io);
+    bytes.* = (f.stat(io) catch return null).size;
     var len_buf: [8]u8 = undefined;
     if ((f.readPositionalAll(io, &len_buf, 0) catch return null) != 8) return null;
     const len = std.mem.readInt(u64, &len_buf, .little);
@@ -410,12 +414,17 @@ fn bodyRefs(
     gen_frames: u32,
     refs: *std.ArrayList(h3.ResolvedRef),
     encoded: *std.ArrayList(bool),
+    mod_total: *u64,
 ) !void {
+    mod_total.* = 0;
     if (o.get("ref_mod_paths")) |v| if (v == .array) for (v.array.items) |item| {
         if (item != .string) return error.UnpriceableRef;
-        const meta = refModMeta(a, item.string) orelse return error.UnpriceableRef;
+        var mod_bytes: u64 = 0;
+        const meta = refModMeta(a, item.string, &mod_bytes) orelse return error.UnpriceableRef;
         try refs.append(a, meta.toResolvedRef(0, 0));
         try encoded.append(a, false);
+        // A RefMod is mapped whole before any streamed weight loads; its own bytes bound its tensors.
+        mod_total.* +|= mod_bytes;
     };
     const mode: h3.RefImageSizing = if (o.get("ref_image_size")) |m|
         (if (m == .string and std.mem.eql(u8, m.string, "max")) .max else .match)
@@ -486,21 +495,35 @@ pub fn refEncode(
     var worst: u64 = 0;
     for (refs, encoded) |r, live| {
         if (!live) continue;
-        if (r.kind == .audio) {
+        // A reference that must be encoded opens a VAE; a pack that cannot show its size cannot be
+        // priced, and the caller refuses by name rather than billing the encode as nothing.
+        if ((r.kind != .audio and video_vae_bytes == 0) or (r.audio_t > 0 and audio_vae_bytes == 0))
+            return error.MissingVae;
+        // A reference video's soundtrack is encoded through the SAME audio VAE as a standalone clip.
+        if (r.audio_t > 0) {
             out.audio_vae_bytes = @max(out.audio_vae_bytes, audio_vae_bytes);
             out.audio_frames = @max(out.audio_frames, @as(u64, r.audio_t) * (h3.SAMPLE_RATE / h3.AUDIO_LATENT_FPS));
-            continue;
         }
+        if (r.kind == .audio) continue;
         const px = @as(u64, r.canvas.w) * @as(u64, r.canvas.h);
         const frames: u64 = if (r.kind == .image) 1 else @max(@as(u64, r.frames), 1);
-        // A still is one frame through the conv; a video is repeat-padded to a whole clip, so its
-        // conv pass is `VAE_CLIP_FRAMES` frames and it keeps one more full-length f32 copy (the pad).
+        // A still is one frame through the conv; a video is repeat-padded to whole clips, so its f32
+        // working set is the clip it read plus the padded one, and its conv pass is a whole clip.
         const video = frames > 1;
-        const f32_copies: u64 = if (video) 2 else 1;
+        const padded = if (video) (frames + stream_budget.VAE_CLIP_FRAMES - 1) / stream_budget.VAE_CLIP_FRAMES * stream_budget.VAE_CLIP_FRAMES else frames;
+        // The tower sees the QWEN canvas (`vision.zig` `fitCanvas` of the VAE one): a still holds one
+        // block, a video one block per `qwenFrameStride` frames.
+        const fit = vision.fitCanvas(r.canvas.h, r.canvas.w);
+        const fit_px = @as(u64, fit.h) * @as(u64, fit.w);
+        const fit_frames = if (video) frames / h3.qwenFrameStride() else 1;
+        // Every reference's own pixels stay resident: the DiT canvas and the tower canvas, both bf16.
+        out.pixels_bytes +|= px * frames * 3 * 2 + fit_px * fit_frames * 3 * 2;
+        out.presentation_rows +|= @as(u64, fit.h / vision.PATCH) * (fit.w / vision.PATCH) + REF_LABEL_ROWS;
+        out.vision_rows = @max(out.vision_rows, @as(u64, fit.h / vision.PATCH) * (fit.w / vision.PATCH));
         const cand: stream_budget.RefEncode = .{
             .vae_bytes = video_vae_bytes,
             .pixels_bytes = px * frames * 3 * 2,
-            .f32_bytes = px * frames * 3 * 4 * f32_copies,
+            .f32_bytes = px * (frames + padded) * 3 * 4,
             .clip_frames = if (video) stream_budget.VAE_CLIP_FRAMES else @as(u32, 1),
             .canvas_px = px,
         };
@@ -508,18 +531,18 @@ pub fn refEncode(
         if (transient > worst) {
             worst = transient;
             out.vae_bytes = cand.vae_bytes;
-            out.pixels_bytes = cand.pixels_bytes;
             out.f32_bytes = cand.f32_bytes;
             out.clip_frames = cand.clip_frames;
             out.canvas_px = cand.canvas_px;
         }
-        // The tower sees the QWEN canvas (`vision.zig` `fitCanvas` of the VAE one), one vision block
-        // at a time: a still is one block, a video one block per 2-frame pair.
-        const fit = vision.fitCanvas(r.canvas.h, r.canvas.w);
-        out.vision_rows = @max(out.vision_rows, @as(u64, fit.h / vision.PATCH) * (fit.w / vision.PATCH));
     }
     return out;
 }
+
+/// Tokens a reference's own labels and delimiters add to the presentation, on top of its vision tokens:
+/// the text encoder's real sequence, and so its mask and its DiT text segment, are that much longer than
+/// the prompt alone. An allowance, not arithmetic — one render at the ceiling confirms it is not low.
+pub const REF_LABEL_ROWS: u64 = 64;
 
 /// What a request's reference inputs add to the streamed bill, from the BODY alone: the rows
 /// `geometry.refCondRows` gives the same blocks the live path builds, and the read phase above.
@@ -530,14 +553,19 @@ pub fn refBill(a: std.mem.Allocator, dir: *const abi.PackDir, o: std.json.Object
     defer refs.deinit(a);
     var encoded: std.ArrayList(bool) = .empty;
     defer encoded.deinit(a);
-    try bodyRefs(a, o, gen_w, gen_h, gen_frames, &refs, &encoded);
+    var mod_bytes: u64 = 0;
+    try bodyRefs(a, o, gen_w, gen_h, gen_frames, &refs, &encoded, &mod_bytes);
     if (refs.items.len == 0) return .{};
     var blocks: [h3.MAX_REF_TOTAL]h3.RefBlock = undefined;
     if (refs.items.len > blocks.len) return error.UnpriceableRef;
     for (refs.items, 0..) |r, i| blocks[i] = h3.refBlockFor(r);
     return .{
         .rows = h3.refCondRows(blocks[0..refs.items.len]),
-        .encode = try refEncode(refs.items, encoded.items, dir.fileBytes("video_vae.safetensors"), dir.fileBytes("audio_vae.safetensors")),
+        .encode = blk: {
+            var e = try refEncode(refs.items, encoded.items, dir.fileBytes("video_vae.safetensors"), dir.fileBytes("audio_vae.safetensors"));
+            e.mod_bytes = mod_bytes;
+            break :blk e;
+        },
     };
 }
 
@@ -546,6 +574,14 @@ pub fn streamingBudget(dir: *const abi.PackDir, request: stream_budget.Request) 
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     return stream_budget.fromPack(arena.allocator(), dir, request);
+}
+
+/// The streamed estimate's sequence rows: the target's own, the reference condition rows every step
+/// carries, and the prompt's ceiling rows (a streamed request is refused above
+/// `MAX_STREAM_PROMPT_TOKENS`). A total that cannot be held is billed as unknown, never wrapped.
+fn billRows(target_rows: u64, ref_rows: u64) u64 {
+    const with_refs = std.math.add(u64, target_rows, ref_rows) catch return std.math.maxInt(u64);
+    return std.math.add(u64, with_refs, h3.MAX_STREAM_PROMPT_TOKENS) catch std.math.maxInt(u64);
 }
 
 /// Scheduler reserve. Legacy bodies reserve nothing (the step refuses a canvas that does not fit).
@@ -580,7 +616,7 @@ pub fn billRequest(dir: *const abi.PackDir, _: *const abi.Machine, body: abi.Str
     // request is refused above MAX_STREAM_PROMPT_TOKENS tokens, so this is the most it can add.
     // A payload whose header cannot be read is billed as unknown (maxInt), never as nothing.
     const refs = refBill(a, dir, o, width, height, shape.frame_count) catch return std.math.maxInt(u64);
-    const rows = requestRows(width, height, shape.frame_count, bodyKeyframeCount(o)) + refs.rows + h3.MAX_STREAM_PROMPT_TOKENS;
+    const rows = billRows(requestRows(width, height, shape.frame_count, bodyKeyframeCount(o)), refs.rows);
     var steps = std.math.clamp(bodyU32(o, "steps", if (turbo) 4 else 30), 1, 100);
     if (o.get("refine_sigmas")) |v| {
         if (v == .array and v.array.items.len > 1) steps = @max(steps, @as(u32, @intCast(v.array.items.len - 1)));
@@ -1149,8 +1185,10 @@ test "billRequest: reference rows and read phase come from the payloads' own geo
     const mod_bill = try refBill(ar, &dir, mod_parsed.value.object, 512, 512, 56);
     try std.testing.expectEqual(@as(u64, 8), mod_bill.rows);
     try std.testing.expectEqual(@as(u64, 0), mod_bill.encode.vae_bytes);
-    try std.testing.expectEqual(@as(u64, 0), try stream_budget.refPhaseBytes(mod_bill.encode));
     try std.testing.expectEqual(@as(u64, 0), mod_bill.encode.vision_rows);
+    // ...and the file it maps is priced: a RefMod's tensors are bounded by its own bytes, which a latent
+    // grid too small to give one DiT row says nothing about.
+    try std.testing.expectEqual(@as(u64, @intCast(refmod.items.len)), try stream_budget.refPhaseBytes(mod_bill.encode));
 
     // An unreadable payload and a payload that claims an impossible size are both unpriceable: the bill
     // must never guess low. A body with no references bills nothing at all.

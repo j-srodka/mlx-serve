@@ -915,8 +915,12 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     // MAX_STREAM_PROMPT_TOKENS tokens (refused above, before the text encoder loads), and those rows
     // live in the DiT sequence and its attention cache for every step. A reference block's rows are
     // CONDITION rows: they are extra DiT rows on every step, so they cannot be streamed either.
-    const rows = config.requestRows(width, height, shape.frame_count, @intCast(kfs.n)) + h3.refCondRows(ref_blocks) + ref_bill.rows;
-    const stream_rows = rows + h3.MAX_STREAM_PROMPT_TOKENS;
+    // Checked: `refCondRows` saturates on an unvalidated grid, and a saturated total must refuse rather
+    // than wrap back into a small bill.
+    const no_bill = "the conditioning rows of this request do not fit a bill";
+    var rows = std.math.add(u64, config.requestRows(width, height, shape.frame_count, @intCast(kfs.n)), h3.refCondRows(ref_blocks)) catch return Verdict.named(.unsupported, no_bill);
+    rows = std.math.add(u64, rows, ref_bill.rows) catch return Verdict.named(.unsupported, no_bill);
+    const stream_rows = std.math.add(u64, rows, h3.MAX_STREAM_PROMPT_TOKENS) catch return Verdict.named(.unsupported, no_bill);
     const activations = config.activationBytes(rows, bcast_row);
     if (dit_streaming) _ = e.resident.release();
     // The streamed estimate bills the encoder's prompt forward as a FUSED attention pass (no heads x tokens x

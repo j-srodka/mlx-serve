@@ -92,6 +92,7 @@ pub const CANVAS_MULTIPLE = geometry.CANVAS_MULTIPLE;
 pub const BASE_SHORT_EDGE = geometry.BASE_SHORT_EDGE;
 pub const MAX_PIXELS = geometry.MAX_PIXELS;
 pub const FPS = geometry.FPS;
+pub const qwenFrameStride = geometry.qwenFrameStride;
 pub const AUDIO_LATENT_FPS = geometry.AUDIO_LATENT_FPS;
 
 /// Defaults from the checkpoint's `model_index.json` `sigma_shift_scales`.
@@ -312,14 +313,6 @@ pub fn resolveRefs(
         .refs = try refs.toOwnedSlice(allocator),
         .blocks = try blocks.toOwnedSlice(allocator),
     } };
-}
-
-/// Source-frame indices Qwen sees for a reference video: every 12th frame, i.e.
-/// 2 fps out of 24. The DiT sees ALL the frames through the VAE; the vision
-/// tower sees this subsample with timestamps, which is what the `<T.T seconds>`
-/// labels count.
-pub fn qwenFrameStride() u32 {
-    return FPS / 2;
 }
 
 pub fn qwenSampledFrames(aligned_frames: u32) u32 {

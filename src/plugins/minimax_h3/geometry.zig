@@ -409,6 +409,11 @@ pub fn refBlockFor(r: ResolvedRef) RefBlock {
 }
 
 /// Rows one latent frame of a reference block contributes.
+/// Source-frame indices Qwen sees for a reference video: every 12th frame, i.e. 2 fps out of 24.
+pub fn qwenFrameStride() u32 {
+    return FPS / 2;
+}
+
 pub fn refFrameRows(b: RefBlock) u32 {
     return (b.latent_h / PATCH_H) * (b.latent_w / PATCH_W);
 }
@@ -421,15 +426,17 @@ pub fn refFrameRows(b: RefBlock) u32 {
 pub fn refCondRows(refs: []const RefBlock) u64 {
     var n: u64 = 0;
     for (refs) |b| {
-        const rows = @as(u64, b.latent_h / PATCH_H) * @as(u64, b.latent_w / PATCH_W);
+        // Saturating everywhere: a ref-mod header is unvalidated, and a wrapped product would bill a
+        // huge block as a tiny one.
+        const rows = @as(u64, b.latent_h / PATCH_H) *| @as(u64, b.latent_w / PATCH_W);
         switch (b.kind) {
             .image => n +|= rows,
             .audio => {
-                if (b.audio_t > 0) n +|= @as(u64, b.audio_t) * 2;
+                if (b.audio_t > 0) n +|= @as(u64, b.audio_t) *| 2;
             },
             .video => {
-                if (b.audio_t > 0) n +|= @as(u64, b.audio_t) * 2;
-                n +|= @as(u64, b.latent_t) * rows;
+                if (b.audio_t > 0) n +|= @as(u64, b.audio_t) *| 2;
+                n +|= @as(u64, b.latent_t) *| rows;
             },
         }
     }
