@@ -630,13 +630,15 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     if (b.flag("dit_streaming") and u32Field(&b, "chain_windows", 1) > 1)
         return Verdict.named(.unsupported, "dit_streaming does not support chained windows (chain_windows > 1): send one window per request");
     // Before encode_only and refine:false. Both of those load weights and write a sidecar.
+    // References are priced from the body (`config.refBill`), so they load nothing and admission is asked
+    // about them too; a latent sidecar or an upscale would have to be read.
     if (b.flag("admission_only")) {
         if (!b.flag("dit_streaming")) return bad("admission_only requires dit_streaming");
-        if (b.flag("encode_only")) return Verdict.named(.unsupported, "admission_only does not load weights; omit latent sidecars, latent_upscale, and references");
+        if (b.flag("encode_only")) return Verdict.named(.unsupported, "admission_only does not load weights; omit latent sidecars and latent_upscale");
         if (b.get("refine")) |rv| if (rv == .bool and !rv.bool)
-            return Verdict.named(.unsupported, "admission_only does not load weights; omit latent sidecars, latent_upscale, and references");
-        inline for (.{ "latent_init_path", "latent_prefix_path", "latent_suffix_path", "latent_upscale", "latent_mask_path", "ref_images", "ref_videos", "ref_audios", "ref_mod_paths" }) |field| {
-            if (fieldSet(&b, field)) return Verdict.named(.unsupported, "admission_only does not load weights; omit latent sidecars, latent_upscale, and references");
+            return Verdict.named(.unsupported, "admission_only does not load weights; omit latent sidecars and latent_upscale");
+        inline for (.{ "latent_init_path", "latent_prefix_path", "latent_suffix_path", "latent_upscale", "latent_mask_path" }) |field| {
+            if (fieldSet(&b, field)) return Verdict.named(.unsupported, "admission_only does not load weights; omit latent sidecars and latent_upscale");
         }
     }
     if (b.flag("encode_only")) {
@@ -843,13 +845,10 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     }
     const has_live_refs = fieldSet(&b, "ref_images") or fieldSet(&b, "ref_videos") or fieldSet(&b, "ref_audios");
     const has_ref_mod_paths = fieldSet(&b, "ref_mod_paths");
-    // Their real geometry is not in the scheduler bill (own pixel size, own audio length, ref-mod metadata).
-    if (dit_streaming and (has_live_refs or has_ref_mod_paths))
-        return Verdict.named(.unsupported, "dit_streaming cannot price reference images, audio, or ref_mod files; omit them");
     if (admission_only) {
         if (!dit_streaming) return bad("admission_only requires dit_streaming");
-        if (has_latent_init or has_latent_prefix_path or has_latent_suffix_path or has_latent_upscale or has_latent_mask or has_live_refs or has_ref_mod_paths)
-            return Verdict.named(.unsupported, "admission_only does not load weights; omit latent sidecars, latent_upscale, and references");
+        if (has_latent_init or has_latent_prefix_path or has_latent_suffix_path or has_latent_upscale or has_latent_mask)
+            return Verdict.named(.unsupported, "admission_only does not load weights; omit latent sidecars and latent_upscale");
     }
     if (has_ref_mod_paths and fieldSet(&b, "ref_images"))
         return Verdict.named(.unsupported, "do not mix 'ref_mod_paths' with ref_images");
@@ -867,9 +866,17 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
         const d = std.Io.Dir.openDirAbsolute(io, parent, .{}) catch return bad("'latent_out' parent directory does not exist");
         d.close(io);
     }
-    if (has_ref_mod_paths) if (refModPaths(req, &b, s, &refs) catch |err| return job.failure(err, "MiniMax-H3 generation failed")) |v| return v;
-    const audio_ref_mods = countRefModAudioPacks(refs.items);
-    if (has_live_refs) if (references(req, &b, width, height, shape.frame_count, s, &refs, h3.RefLimits.generation, audio_ref_mods) catch |err| return job.failure(err, "MiniMax-H3 generation failed")) |v| return v;
+    // admission_only loads no weights, so it prices the body's own payload headers instead of
+    // decoding them; the live path decodes and bills what it actually holds (`refEncode` below).
+    var ref_bill: config.RefBill = .{};
+    if (admission_only and (has_live_refs or has_ref_mod_paths)) {
+        ref_bill = config.refBill(gpa, dir, b.object(), width, height, shape.frame_count) catch
+            return Verdict.named(.unsupported, "the reference payloads could not be priced — their own headers are unreadable");
+    } else {
+        if (has_ref_mod_paths) if (refModPaths(req, &b, s, &refs) catch |err| return job.failure(err, "MiniMax-H3 generation failed")) |v| return v;
+        const audio_ref_mods = countRefModAudioPacks(refs.items);
+        if (has_live_refs) if (references(req, &b, width, height, shape.frame_count, s, &refs, h3.RefLimits.generation, audio_ref_mods) catch |err| return job.failure(err, "MiniMax-H3 generation failed")) |v| return v;
+    }
     if (refs.items.len > h3.MAX_REF_TOTAL)
         return req.refuseFmt(.unsupported, "too many references", "too many references: at most {d} files across live refs and ref_mod_paths combined", .{h3.MAX_REF_TOTAL});
     const has_refs = has_refs_intent or refs.items.len > 0;
@@ -883,9 +890,12 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     };
     if (h3.keyframeSidecarBindingError(kf_has_first, kf_has_last, has_latent_prefix_path, has_latent_suffix_path)) |msg| return Verdict.named(.unsupported, msg);
     if (e.supports_refs and !e.supports_t2va) {
-        const visual = for (refs.items) |m| {
-            if (m.ref.kind != .audio) break true;
-        } else false;
+        // `admission_only` decodes nothing, so the body's own lists answer for it.
+        const visual = blk: {
+            if (has_live_refs and (fieldSet(&b, "ref_images") or fieldSet(&b, "ref_videos"))) break :blk true;
+            for (refs.items) |m| if (m.ref.kind != .audio) break :blk true;
+            break :blk false;
+        };
         if (!visual) return bad("this pack generates from references — attach at least one image or video ('ref_images' / 'ref_videos')");
     }
 
@@ -903,8 +913,9 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     };
     // The streamed estimate carries the prompt's ceiling rows: a prompt is at most
     // MAX_STREAM_PROMPT_TOKENS tokens (refused above, before the text encoder loads), and those rows
-    // live in the DiT sequence and its attention cache for every step.
-    const rows = config.requestRows(width, height, shape.frame_count, @intCast(kfs.n)) + h3.refCondRows(ref_blocks);
+    // live in the DiT sequence and its attention cache for every step. A reference block's rows are
+    // CONDITION rows: they are extra DiT rows on every step, so they cannot be streamed either.
+    const rows = config.requestRows(width, height, shape.frame_count, @intCast(kfs.n)) + h3.refCondRows(ref_blocks) + ref_bill.rows;
     const stream_rows = rows + h3.MAX_STREAM_PROMPT_TOKENS;
     const activations = config.activationBytes(rows, bcast_row);
     if (dit_streaming) _ = e.resident.release();
@@ -945,6 +956,24 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
             defer dit_h.deinit();
             if (dit_stream_mod.refuseUnsupportedPack(gpa, &dit_h, e.geometry.dit.num_layers, e.vsa != null, two_time != null)) |why|
                 return Verdict.named(.unsupported, why);
+            // The read phase that encodes the references: the VAE file and the largest single
+            // reference's transient, the vision tower over its grid, the audio VAE over its clip.
+            // `admission_only` decoded no reference, so it reports the bill's own phase.
+            var resolved_buf: [h3.MAX_REF_TOTAL]h3.ResolvedRef = undefined;
+            var encoded_buf: [h3.MAX_REF_TOTAL]bool = undefined;
+            for (refs.items, 0..) |m, i| {
+                resolved_buf[i] = m.ref;
+                encoded_buf[i] = m.latent == null;
+            }
+            const ref_encode = ref_phase: {
+                if (admission_only) break :ref_phase ref_bill.encode;
+                break :ref_phase config.refEncode(
+                    resolved_buf[0..refs.items.len],
+                    encoded_buf[0..refs.items.len],
+                    dir.fileBytes("video_vae.safetensors"),
+                    dir.fileBytes("audio_vae.safetensors"),
+                ) catch return Verdict.named(.unsupported, "the reference read phase could not be priced");
+            };
             streamed_estimate = config.streamingBudget(dir, .{
                 .num_layers = e.geometry.dit.num_layers,
                 .hidden_size = e.geometry.dit.hidden_size,
@@ -957,6 +986,7 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
                 .bcast_row_bytes = bcast_row,
                 .auxiliary_bytes = up_ws,
                 .te = config.stream_budget.teDims(e.geometry.te),
+                .refs = ref_encode,
             }) catch return Verdict.named(.unsupported, "streamed checkpoint headers could not be priced");
             const reserve = config.billRequest(dir, &e.machine, req.body);
             admission_mod.checkReserve(streamed_estimate.?.peak_bytes, up_ws, reserve) catch
@@ -2038,14 +2068,24 @@ test "minimax_h3 plugin: admission_only refuses encode and upscale before any si
     try testing.expectError(error.FileNotFound, std.Io.Dir.openFileAbsolute(io, up_out, .{}));
 }
 
-test "minimax_h3 plugin: dit_streaming refuses a reference the bill cannot price" {
+test "minimax_h3 plugin: the streamed reference bill mirrors the VAE encoder it prices" {
+    // `stream_budget` cannot import the VAE (a `config.zig` reaches no MLX), so its three mirrors of the
+    // encoder's geometry are pinned here, where both sides are in scope.
+    try testing.expectEqual(vae_mod.CLIP_LENGTH, config.stream_budget.VAE_CLIP_FRAMES);
+    try testing.expectEqual(vae_mod.ENC_CH, config.stream_budget.VAE_ENC_CH);
+    try testing.expectEqual(@as(u64, vae_mod.TILE_SIZE) * vae_mod.TILE_SIZE, config.stream_budget.VAE_TILE_PX);
+}
+
+test "minimax_h3 plugin: a streamed render prices its references instead of refusing them" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    var pack = try MediaPack.open(arena.allocator());
+    const a = arena.allocator();
+    // A pack that DOES serve ref2va, so nothing but the billing stands between the request and the run.
+    var pack = try MediaPack.openFixture(a, try hybridConformanceFixture(a));
     defer pack.close();
     const dir = pack.mem.packDir();
     const m: abi.Machine = .{ .ram_total = 64 << 30, .ram_available = 64 << 30 };
-    var buf: [512]u8 = undefined;
+    var buf: [4096]u8 = undefined;
     var len: usize = 0;
     const Quiet = struct {
         fn report(_: ?*anyopaque, _: abi.Str, _: u32, _: u32) callconv(.c) void {}
@@ -2053,15 +2093,40 @@ test "minimax_h3 plugin: dit_streaming refuses a reference the bill cannot price
             return false;
         }
     };
-    const req: abi.Request = .{
-        .body = .of("{\"prompt\":\"x\",\"width\":64,\"height\":64,\"num_frames\":5,\"dit_streaming\":true,\"ref_images\":[\"QUJD\"]}"),
+    // The door check is gone: a reference no longer answers differently from a bare body. This fixture's
+    // text encoder is below the streamed head width, so both requests stop at the SAME later check.
+    const priced = try std.fmt.allocPrint(a,
+        "{{\"admission_only\":true,\"dit_streaming\":true,\"prompt\":\"x\",\"width\":64,\"height\":64,\"num_frames\":5,\"ref_images\":[\"{s}\"]}}",
+        .{tiny_ref_png_b64});
+    const priced_req: abi.Request = .{
+        .body = .of(priced),
         .machine = &m,
         .dir = &dir,
         .message = .{ .ptr = &buf, .cap = buf.len, .len = &len },
     };
-    const v = table.step(pack.engine, &req, &.{ .ctx = null, .report = Quiet.report, .boundary = Quiet.boundary });
-    try testing.expect(v.code == .unsupported);
-    try testing.expect(std.mem.indexOf(u8, v.why.slice(), "dit_streaming cannot price reference") != null);
+    const v = table.step(pack.engine, &priced_req, &.{ .ctx = null, .report = Quiet.report, .boundary = Quiet.boundary });
+    len = 0;
+    const bare_req: abi.Request = .{
+        .body = .of("{\"admission_only\":true,\"dit_streaming\":true,\"prompt\":\"x\",\"width\":64,\"height\":64,\"num_frames\":5}"),
+        .machine = &m,
+        .dir = &dir,
+        .message = .{ .ptr = &buf, .cap = buf.len, .len = &len },
+    };
+    const bare = table.step(pack.engine, &bare_req, &.{ .ctx = null, .report = Quiet.report, .boundary = Quiet.boundary });
+    try testing.expect(v.code == bare.code);
+    try testing.expect(std.mem.eql(u8, v.why.slice(), bare.why.slice()));
+    try testing.expect(std.mem.indexOf(u8, v.why.slice(), "dit_streaming cannot price") == null);
+    // A payload whose own header cannot be read is refused by name instead of being billed as nothing.
+    len = 0;
+    const unreadable_req: abi.Request = .{
+        .body = .of("{\"admission_only\":true,\"dit_streaming\":true,\"prompt\":\"x\",\"width\":64,\"height\":64,\"num_frames\":5,\"ref_images\":[\"QUJD\"]}"),
+        .machine = &m,
+        .dir = &dir,
+        .message = .{ .ptr = &buf, .cap = buf.len, .len = &len },
+    };
+    const unreadable = table.step(pack.engine, &unreadable_req, &.{ .ctx = null, .report = Quiet.report, .boundary = Quiet.boundary });
+    try testing.expect(unreadable.code == .unsupported);
+    try testing.expect(std.mem.indexOf(u8, unreadable.why.slice(), "could not be priced") != null);
 }
 
 test "minimax_h3 plugin: a reference the server cannot use is refused by name, never dropped" {
