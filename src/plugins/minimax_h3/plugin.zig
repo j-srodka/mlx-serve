@@ -988,12 +988,12 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
                 .frames = shape.frame_count,
                 .lora_bytes = lora_bytes,
                 .bcast_row_bytes = bcast_row,
-                .auxiliary_bytes = up_ws,
+                .auxiliary_bytes = up_ws +| config.sidecarBytes(b.object()),
                 .te = config.stream_budget.teDims(e.geometry.te),
                 .refs = ref_encode,
             }) catch return Verdict.named(.unsupported, "streamed checkpoint headers could not be priced");
             const reserve = config.billRequest(dir, &e.machine, req.body);
-            admission_mod.checkReserve(streamed_estimate.?.peak_bytes, up_ws, reserve) catch
+            admission_mod.checkReserve(streamed_estimate.?.peak_bytes, up_ws +| config.sidecarBytes(b.object()), reserve) catch
                 return Verdict.named(.unsupported, "the canvas exceeds the streamed scheduler reserve: use a smaller canvas or fewer frames");
             const peak = reserve;
             const avail_s = config.availBytes(mem.host_avail, mem.gpu_limit, mem.gpu_active);

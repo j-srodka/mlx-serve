@@ -576,6 +576,26 @@ pub fn streamingBudget(dir: *const abi.PackDir, request: stream_budget.Request) 
     return stream_budget.fromPack(arena.allocator(), dir, request);
 }
 
+/// Bytes the whole-file latent sidecars a request pins occupy: each is loaded and evaluated before the
+/// DiT is planned, and a sidecar may carry more frames than the window holds. A path that cannot be
+/// stat'ed bills nothing here and fails its own load by name.
+pub fn sidecarBytes(o: std.json.ObjectMap) u64 {
+    var n: u64 = 0;
+    for ([_][]const u8{ "latent_init_path", "latent_prefix_path", "latent_suffix_path" }) |key| {
+        const v = o.get(key) orelse continue;
+        if (v != .string) continue;
+        n +|= fileBytesAt(v.string);
+    }
+    return n;
+}
+
+fn fileBytesAt(path: []const u8) u64 {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const f = std.Io.Dir.openFileAbsolute(io, path, .{}) catch return 0;
+    defer f.close(io);
+    return (f.stat(io) catch return 0).size;
+}
+
 /// The streamed estimate's sequence rows: the target's own, the reference condition rows every step
 /// carries, and the prompt's ceiling rows (a streamed request is refused above
 /// `MAX_STREAM_PROMPT_TOKENS`). A total that cannot be held is billed as unknown, never wrapped.
@@ -626,7 +646,7 @@ pub fn billRequest(dir: *const abi.PackDir, _: *const abi.Machine, body: abi.Str
     var lora = dir.fileBytes("turbo_lora.safetensors");
     if (!turbo) lora = 0;
     lora += bodyLoraBytes(o);
-    const up = if (o.get("latent_upscale") != null) upscaleWorkingSet(height / h3.VAE_SPATIAL, width / h3.VAE_SPATIAL, shape.latent_t) else 0;
+    const up = std.math.add(u64, if (o.get("latent_upscale") != null) upscaleWorkingSet(height / h3.VAE_SPATIAL, width / h3.VAE_SPATIAL, shape.latent_t) else 0, sidecarBytes(o)) catch return std.math.maxInt(u64);
     const estimate = streamingBudget(dir, .{ .num_layers = g.dit.num_layers, .hidden_size = g.dit.hidden_size, .steps = steps, .rows = rows, .width = width, .height = height, .frames = shape.frame_count, .lora_bytes = lora, .bcast_row_bytes = bcast_row, .auxiliary_bytes = up, .te = stream_budget.teDims(g.te), .refs = refs.encode }) catch return std.math.maxInt(u64);
     return estimate.reserve_bytes;
 }
@@ -1176,6 +1196,15 @@ test "billRequest: reference rows and read phase come from the payloads' own geo
     try std.testing.expectEqual(@as(u64, 4 << 30), bill.encode.vae_bytes);
     try std.testing.expectEqual(@as(u64, 1 << 30), bill.encode.audio_vae_bytes);
     try std.testing.expectEqual(@as(u32, 17), bill.encode.clip_frames);
+
+    // A pinned latent sidecar is a whole file loaded and evaluated before the DiT is planned, so it is
+    // part of the auxiliary reserve a streamed request must carry.
+    var pin_bytes: [4096]u8 = @splat(0);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pin.safetensors", .data = &pin_bytes });
+    const pin_body = try std.fmt.allocPrint(ar, "{{\"latent_init_path\":\"{s}/pin.safetensors\"}}", .{path_buf[0..path_len]});
+    const pin_parsed = try std.json.parseFromSlice(std.json.Value, ar, pin_body, .{});
+    defer pin_parsed.deinit();
+    try std.testing.expectEqual(@as(u64, 4096), sidecarBytes(pin_parsed.value.object));
 
     // A ref-mod latent adds rows only, from its own meta: 2 latent frames on a 4x4 latent grid, i.e.
     // 2 x (2x2) DiT rows.
