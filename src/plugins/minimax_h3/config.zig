@@ -8,6 +8,9 @@ const sdk = @import("../../sdk/root.zig");
 const pack_bytes = @import("../../sdk/media/pack_bytes.zig");
 const config_fields = @import("../../sdk/media/config_fields.zig");
 const h3 = @import("geometry.zig");
+const vision = @import("vision.zig");
+const wav = @import("../../sdk/media/wav.zig");
+const refmod_meta = @import("../../h3_refmod_meta.zig");
 pub const stream_budget = @import("stream_budget.zig");
 
 pub const plugin = @import("../../sdk/plugin.zig").Plugin{
@@ -234,6 +237,308 @@ fn upscaleWorkingSet(lat_h: u32, lat_w: u32, latent_t: u32) u64 {
     return w + feat * 6;
 }
 
+/// A reference set's own bill: the DiT rows its blocks add, and the read phase that encodes them.
+pub const RefBill = struct {
+    rows: u64 = 0,
+    encode: stream_budget.RefEncode = .{},
+};
+
+/// Bytes a base64 payload decodes to, without decoding it: padding only appears on a whole 4-character
+/// group, so anything left over is a trailing partial group.
+fn base64Bytes(text: []const u8) u64 {
+    const whole: u64 = text.len / 4 * 3;
+    const rem: u64 = text.len % 4;
+    const extra: u64 = if (rem >= 2) rem - 1 else 0;
+    var pad: u64 = 0;
+    while (pad < 2 and pad < text.len and text[text.len - 1 - pad] == '=') pad += 1;
+    return whole + extra -| pad;
+}
+
+/// The head of a base64 payload, decoded: an image's own size header, or a WAV's `fmt ` chunk. A
+/// JPEG's SOF marker sits behind its EXIF block, which a phone camera fills with a thumbnail, so
+/// this reads far more than a PNG's 24-byte IHDR needs.
+fn base64Head(text: []const u8, buf: []u8) ?[]const u8 {
+    const chars = @min(text.len - text.len % 4, (buf.len / 3) * 4);
+    if (chars == 0) return null;
+    const out = buf[0 .. chars / 4 * 3];
+    std.base64.standard.Decoder.decode(out, text[0..chars]) catch return null;
+    return out;
+}
+
+/// An image payload's own pixel size, from the head of its base64 body.
+fn refImageHeadSizeOf(text: []const u8) ?h3.Canvas {
+    var buf: [256 << 10]u8 = undefined;
+    const head = base64Head(text, &buf) orelse return null;
+    return imageHeadSize(head);
+}
+
+/// The largest side a reference payload's own header may claim: the canvas arithmetic downstream
+/// (`adaptCanvas`, `snap32`) takes a pixel extent, not a claim.
+const MAX_HEAD_EXTENT: u32 = 65535;
+
+/// An image payload's own pixel size from its header — PNG, JPEG or WebP, the three `job.imageUpload`
+/// accepts. `null` for anything else, and for a JPEG whose SOF marker sits past `base64Head`'s window.
+fn imageHeadSize(bytes: []const u8) ?h3.Canvas {
+    const size: ?h3.Canvas = if (bytes.len >= 24 and std.mem.eql(u8, bytes[0..8], &[_]u8{ 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A }) and std.mem.eql(u8, bytes[12..16], "IHDR"))
+        .{ .w = std.mem.readInt(u32, bytes[16..20], .big), .h = std.mem.readInt(u32, bytes[20..24], .big) }
+    else if (bytes.len >= 4 and bytes[0] == 0xFF and bytes[1] == 0xD8)
+        jpegHeadSize(bytes)
+    else if (bytes.len >= 32 and std.mem.eql(u8, bytes[0..4], "RIFF") and std.mem.eql(u8, bytes[8..12], "WEBP"))
+        webpHeadSize(bytes)
+    else
+        null;
+    const sz = size orelse return null;
+    if (sz.w == 0 or sz.h == 0 or sz.w > MAX_HEAD_EXTENT or sz.h > MAX_HEAD_EXTENT) return null;
+    return sz;
+}
+
+fn jpegHeadSize(bytes: []const u8) ?h3.Canvas {
+    var pos: usize = 2;
+    while (pos + 4 <= bytes.len) {
+        if (bytes[pos] != 0xFF) {
+            pos += 1;
+            continue;
+        }
+        const marker = bytes[pos + 1];
+        if (marker == 0xFF) {
+            pos += 1;
+            continue;
+        }
+        // Standalone markers carry no length; SOF0..SOF15 (less DHT, JPG, DAC) carries the size.
+        if (marker == 0xD8 or marker == 0x01 or (marker >= 0xD0 and marker <= 0xD7)) {
+            pos += 2;
+            continue;
+        }
+        if (marker == 0xD9 or marker == 0xDA) return null;
+        const size: usize = std.mem.readInt(u16, bytes[pos + 2 ..][0..2], .big);
+        if (size < 2) return null;
+        if ((marker >= 0xC0 and marker <= 0xCF) and marker != 0xC4 and marker != 0xC8 and marker != 0xCC) {
+            if (pos + 9 > bytes.len) return null;
+            const h = std.mem.readInt(u16, bytes[pos + 5 ..][0..2], .big);
+            const w = std.mem.readInt(u16, bytes[pos + 7 ..][0..2], .big);
+            return if (w == 0 or h == 0) null else .{ .w = w, .h = h };
+        }
+        pos += 2 + size;
+    }
+    return null;
+}
+
+fn webpHeadSize(bytes: []const u8) ?h3.Canvas {
+    const kind = bytes[12..16];
+    if (std.mem.eql(u8, kind, "VP8X") and bytes.len >= 30) {
+        const w = @as(u32, bytes[24]) | (@as(u32, bytes[25]) << 8) | (@as(u32, bytes[26]) << 16);
+        const h = @as(u32, bytes[27]) | (@as(u32, bytes[28]) << 8) | (@as(u32, bytes[29]) << 16);
+        return if (w == 0 or h == 0) null else .{ .w = w + 1, .h = h + 1 };
+    }
+    if (std.mem.eql(u8, kind, "VP8 ") and bytes.len >= 30) {
+        if (!(bytes[23] == 0x9D and bytes[24] == 0x01 and bytes[25] == 0x2A)) return null;
+        const w = std.mem.readInt(u16, bytes[26..28], .little) & 0x3FFF;
+        const h = std.mem.readInt(u16, bytes[28..30], .little) & 0x3FFF;
+        return if (w == 0 or h == 0) null else .{ .w = w, .h = h };
+    }
+    // VP8L: a signature byte, then 14 bits of (width - 1) and 14 of (height - 1).
+    if (std.mem.eql(u8, kind, "VP8L") and bytes.len >= 25 and bytes[20] == 0x2F) {
+        const b = std.mem.readInt(u32, bytes[21..25], .little);
+        return .{ .w = (b & 0x3FFF) + 1, .h = ((b >> 14) & 0x3FFF) + 1 };
+    }
+    return null;
+}
+
+/// 32 kHz sample frames a WAV payload becomes — the arithmetic `wav32kStereo` runs (decode, stereo,
+/// linear resample) from the `fmt ` chunk and the payload's decoded length, without the samples. A
+/// data chunk shorter than the payload is priced whole, so this is a ceiling.
+fn refWavFrames32k(text: []const u8) ?u32 {
+    var buf: [4 << 10]u8 = undefined;
+    const head = base64Head(text, &buf) orelse return null;
+    if (head.len < 44 or !std.mem.eql(u8, head[0..4], "RIFF") or !std.mem.eql(u8, head[8..12], "WAVE")) return null;
+    var rate: u32 = 0;
+    var channels: u16 = 0;
+    var bits: u16 = 0;
+    var data_at: ?u64 = null;
+    var pos: usize = 12;
+    while (pos + 8 <= head.len) {
+        const id = head[pos .. pos + 4];
+        const size: usize = std.mem.readInt(u32, head[pos + 4 ..][0..4], .little);
+        const body = pos + 8;
+        if (std.mem.eql(u8, id, "fmt ") and body + 16 <= head.len) {
+            channels = std.mem.readInt(u16, head[body + 2 ..][0..2], .little);
+            rate = std.mem.readInt(u32, head[body + 4 ..][0..4], .little);
+            bits = std.mem.readInt(u16, head[body + 14 ..][0..2], .little);
+        } else if (std.mem.eql(u8, id, "data")) {
+            data_at = body;
+            break;
+        }
+        if (size == 0) break;
+        pos = body + size + (size & 1);
+    }
+    const at = data_at orelse return null;
+    if (channels == 0 or rate < 8000 or bits == 0) return null;
+    const stride: u64 = @as(u64, channels) * (@as(u64, bits) / 8);
+    if (stride == 0) return null;
+    const frames_in = (base64Bytes(text) -| at) / stride;
+    const frames_out = frames_in * h3.SAMPLE_RATE / rate;
+    return @intCast(@min(frames_out, std.math.maxInt(u32)));
+}
+
+/// One `ref_mod_paths` file's meta, from its own header: a safetensors file opens with an 8-byte
+/// little-endian header length, so its latent geometry is readable without loading a tensor.
+fn refModMeta(a: std.mem.Allocator, path: []const u8) ?refmod_meta.Meta {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const f = std.Io.Dir.openFileAbsolute(io, path, .{}) catch return null;
+    defer f.close(io);
+    var len_buf: [8]u8 = undefined;
+    if ((f.readPositionalAll(io, &len_buf, 0) catch return null) != 8) return null;
+    const len = std.mem.readInt(u64, &len_buf, .little);
+    if (len == 0 or len > 4 << 20) return null;
+    const buf = a.alloc(u8, @intCast(len)) catch return null;
+    defer a.free(buf);
+    if ((f.readPositionalAll(io, buf, 8) catch return null) != buf.len) return null;
+    return refmod_meta.metaFromHeader(a, buf) catch null;
+}
+
+/// The references a body asks for, as the generation path resolves them, WITHOUT decoding a
+/// payload: sizes from each image's or frame's own header, audio lengths from the WAV header,
+/// ref-mod geometry from each file's `refmod_meta`, and `encoded[i]` false where a ref-mod latent
+/// already exists. `null` when a payload's header cannot be read — the bill must never guess low.
+fn bodyRefs(
+    a: std.mem.Allocator,
+    o: std.json.ObjectMap,
+    gen_w: u32,
+    gen_h: u32,
+    gen_frames: u32,
+    refs: *std.ArrayList(h3.ResolvedRef),
+    encoded: *std.ArrayList(bool),
+) !void {
+    if (o.get("ref_mod_paths")) |v| if (v == .array) for (v.array.items) |item| {
+        if (item != .string) return error.UnpriceableRef;
+        const meta = refModMeta(a, item.string) orelse return error.UnpriceableRef;
+        try refs.append(a, meta.toResolvedRef(0, 0));
+        try encoded.append(a, false);
+    };
+    const mode: h3.RefImageSizing = if (o.get("ref_image_size")) |m|
+        (if (m == .string and std.mem.eql(u8, m.string, "max")) .max else .match)
+    else
+        .match;
+    if (o.get("ref_images")) |v| if (v == .array) for (v.array.items) |item| {
+        if (item != .string) return error.UnpriceableRef;
+        const src = refImageHeadSizeOf(item.string) orelse return error.UnpriceableRef;
+        const c = h3.refImageCanvas(src.w, src.h, gen_w, gen_h, mode);
+        try refs.append(a, .{
+            .kind = .image,
+            .ordinal = 0,
+            .src_index = 0,
+            .canvas = c,
+            .latent_h = c.h / h3.VAE_SPATIAL,
+            .latent_w = c.w / h3.VAE_SPATIAL,
+        });
+        try encoded.append(a, true);
+    };
+    if (o.get("ref_videos")) |v| if (v == .array) for (v.array.items) |item| {
+        if (item != .object) return error.UnpriceableRef;
+        const frames = item.object.get("frames") orelse return error.UnpriceableRef;
+        if (frames != .array or frames.array.items.len == 0) return error.UnpriceableRef;
+        const first = frames.array.items[0];
+        if (first != .string) return error.UnpriceableRef;
+        const src = refImageHeadSizeOf(first.string) orelse return error.UnpriceableRef;
+        // A reference longer than the generation is cut before it snaps to the ladder: the output
+        // cannot reach it (`h3.resolveRefs`).
+        const n = @min(@as(u32, @intCast(frames.array.items.len)), gen_frames);
+        const aligned = h3.alignRefFrameCount(n);
+        if (aligned == 0) return error.UnpriceableRef;
+        var audio_t: u32 = 0;
+        if (item.object.get("audio")) |au| if (au == .string and au.string.len > 0) {
+            audio_t = h3.audioLatentFrames(refWavFrames32k(au.string) orelse return error.UnpriceableRef);
+        };
+        const c = h3.refVideoCanvas(src.w, src.h);
+        try refs.append(a, .{
+            .kind = .video,
+            .ordinal = 0,
+            .src_index = 0,
+            .canvas = c,
+            .frames = aligned,
+            .latent_t = h3.videoLatentT(aligned),
+            .latent_h = c.h / h3.VAE_SPATIAL,
+            .latent_w = c.w / h3.VAE_SPATIAL,
+            .audio_t = audio_t,
+        });
+        try encoded.append(a, true);
+    };
+    if (o.get("ref_audios")) |v| if (v == .array) for (v.array.items) |item| {
+        if (item != .string) return error.UnpriceableRef;
+        const samples = refWavFrames32k(item.string) orelse return error.UnpriceableRef;
+        try refs.append(a, .{ .kind = .audio, .ordinal = 0, .src_index = 0, .audio_t = h3.audioLatentFrames(samples) });
+        try encoded.append(a, true);
+    };
+}
+
+/// The read phase a resolved reference set costs (`stream_budget.RefEncode`): the VAE file and the
+/// largest single reference's transient, the vision tower over its grid, and the audio VAE over the
+/// longest clip. `encoded[i]` false = a ref-mod latent, which is already on disk: rows only.
+pub fn refEncode(
+    refs: []const h3.ResolvedRef,
+    encoded: []const bool,
+    video_vae_bytes: u64,
+    audio_vae_bytes: u64,
+) !stream_budget.RefEncode {
+    var out: stream_budget.RefEncode = .{};
+    var worst: u64 = 0;
+    for (refs, encoded) |r, live| {
+        if (!live) continue;
+        if (r.kind == .audio) {
+            out.audio_vae_bytes = @max(out.audio_vae_bytes, audio_vae_bytes);
+            out.audio_frames = @max(out.audio_frames, @as(u64, r.audio_t) * (h3.SAMPLE_RATE / h3.AUDIO_LATENT_FPS));
+            continue;
+        }
+        const px = @as(u64, r.canvas.w) * @as(u64, r.canvas.h);
+        const frames: u64 = if (r.kind == .image) 1 else @max(@as(u64, r.frames), 1);
+        // A still is one frame through the conv; a video is repeat-padded to a whole clip, so its
+        // conv pass is `VAE_CLIP_FRAMES` frames and it keeps one more full-length f32 copy (the pad).
+        const video = frames > 1;
+        const f32_copies: u64 = if (video) 2 else 1;
+        const cand: stream_budget.RefEncode = .{
+            .vae_bytes = video_vae_bytes,
+            .pixels_bytes = px * frames * 3 * 2,
+            .f32_bytes = px * frames * 3 * 4 * f32_copies,
+            .clip_frames = if (video) stream_budget.VAE_CLIP_FRAMES else @as(u32, 1),
+            .canvas_px = px,
+        };
+        const transient = try stream_budget.refTransient(cand);
+        if (transient > worst) {
+            worst = transient;
+            out.vae_bytes = cand.vae_bytes;
+            out.pixels_bytes = cand.pixels_bytes;
+            out.f32_bytes = cand.f32_bytes;
+            out.clip_frames = cand.clip_frames;
+            out.canvas_px = cand.canvas_px;
+        }
+        // The tower sees the QWEN canvas (`vision.zig` `fitCanvas` of the VAE one), one vision block
+        // at a time: a still is one block, a video one block per 2-frame pair.
+        const fit = vision.fitCanvas(r.canvas.h, r.canvas.w);
+        out.vision_rows = @max(out.vision_rows, @as(u64, fit.h / vision.PATCH) * (fit.w / vision.PATCH));
+    }
+    return out;
+}
+
+/// What a request's reference inputs add to the streamed bill, from the BODY alone: the rows
+/// `geometry.refCondRows` gives the same blocks the live path builds, and the read phase above.
+/// Zero when the body carries no reference; `error.UnpriceableRef` when a payload's own header
+/// cannot be read, which the caller must price as unknown rather than as nothing.
+pub fn refBill(a: std.mem.Allocator, dir: *const abi.PackDir, o: std.json.ObjectMap, gen_w: u32, gen_h: u32, gen_frames: u32) !RefBill {
+    var refs: std.ArrayList(h3.ResolvedRef) = .empty;
+    defer refs.deinit(a);
+    var encoded: std.ArrayList(bool) = .empty;
+    defer encoded.deinit(a);
+    try bodyRefs(a, o, gen_w, gen_h, gen_frames, &refs, &encoded);
+    if (refs.items.len == 0) return .{};
+    var blocks: [h3.MAX_REF_TOTAL]h3.RefBlock = undefined;
+    if (refs.items.len > blocks.len) return error.UnpriceableRef;
+    for (refs.items, 0..) |r, i| blocks[i] = h3.refBlockFor(r);
+    return .{
+        .rows = h3.refCondRows(blocks[0..refs.items.len]),
+        .encode = try refEncode(refs.items, encoded.items, dir.fileBytes("video_vae.safetensors"), dir.fileBytes("audio_vae.safetensors")),
+    };
+}
+
 /// The scheduler and inference thread use the same header-derived phase calculation.
 pub fn streamingBudget(dir: *const abi.PackDir, request: stream_budget.Request) !stream_budget.Estimate {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -268,11 +573,12 @@ pub fn billRequest(dir: *const abi.PackDir, _: *const abi.Machine, body: abi.Str
     const speed = h3.resolveSpeed(fast, turbo or audio_only);
     const bcast_row: u64 = if (speed.bcast_k > 0) @as(u64, g.dit.num_layers) * g.dit.hidden_size * 2 else 0;
     const shape = h3.temporalShape(frames);
-    // References, ref audio, and ref-mod files are refused by the step: their
-    // own geometry is not knowable from this body, so they are not priced here.
-    // The prompt's ceiling rows ARE priced: a streamed request is refused above
-    // MAX_STREAM_PROMPT_TOKENS tokens, so this is the most it can add.
-    const rows = requestRows(width, height, shape.frame_count, bodyKeyframeCount(o)) + h3.MAX_STREAM_PROMPT_TOKENS;
+    // References are priced from the body's own payload headers (`refBill`): their DiT rows ride
+    // every step, and reading them opens a VAE. The prompt's ceiling rows ARE priced: a streamed
+    // request is refused above MAX_STREAM_PROMPT_TOKENS tokens, so this is the most it can add.
+    // A payload whose header cannot be read is billed as unknown (maxInt), never as nothing.
+    const refs = refBill(a, dir, o, width, height, shape.frame_count) catch return std.math.maxInt(u64);
+    const rows = requestRows(width, height, shape.frame_count, bodyKeyframeCount(o)) + refs.rows + h3.MAX_STREAM_PROMPT_TOKENS;
     var steps = std.math.clamp(bodyU32(o, "steps", if (turbo) 4 else 30), 1, 100);
     if (o.get("refine_sigmas")) |v| {
         if (v == .array and v.array.items.len > 1) steps = @max(steps, @as(u32, @intCast(v.array.items.len - 1)));
@@ -283,7 +589,7 @@ pub fn billRequest(dir: *const abi.PackDir, _: *const abi.Machine, body: abi.Str
     if (!turbo) lora = 0;
     lora += bodyLoraBytes(o);
     const up = if (o.get("latent_upscale") != null) upscaleWorkingSet(height / h3.VAE_SPATIAL, width / h3.VAE_SPATIAL, shape.latent_t) else 0;
-    const estimate = streamingBudget(dir, .{ .num_layers = g.dit.num_layers, .hidden_size = g.dit.hidden_size, .steps = steps, .rows = rows, .width = width, .height = height, .frames = shape.frame_count, .lora_bytes = lora, .bcast_row_bytes = bcast_row, .auxiliary_bytes = up, .te = stream_budget.teDims(g.te) }) catch return std.math.maxInt(u64);
+    const estimate = streamingBudget(dir, .{ .num_layers = g.dit.num_layers, .hidden_size = g.dit.hidden_size, .steps = steps, .rows = rows, .width = width, .height = height, .frames = shape.frame_count, .lora_bytes = lora, .bcast_row_bytes = bcast_row, .auxiliary_bytes = up, .te = stream_budget.teDims(g.te), .refs = refs.encode }) catch return std.math.maxInt(u64);
     return estimate.reserve_bytes;
 }
 
@@ -351,15 +657,20 @@ test "billRequest: dit_streaming fast bills the broadcast cache above turbo" {
     const keyed = billRequest(&dir, &machine, abi.Str.of(
         \\{"dit_streaming":true,"fast":true,"width":864,"height":480,"num_frames":56,"first_frame_image":"x"}
     ));
-    const refs = billRequest(&dir, &machine, abi.Str.of(
+    const junk_ref = billRequest(&dir, &machine, abi.Str.of(
         \\{"dit_streaming":true,"fast":true,"width":864,"height":480,"num_frames":56,"ref_images":["a"]}
     ));
     const up = billRequest(&dir, &machine, abi.Str.of(
         \\{"dit_streaming":true,"fast":true,"width":864,"height":480,"num_frames":56,"latent_upscale":{"factor":2}}
     ));
     try std.testing.expect(keyed > fast);
-    // A reference is not priced. The step refuses it; a larger bill here would be a guess.
-    try std.testing.expectEqual(fast, refs);
+    // A reference payload whose own header cannot be read is billed as UNKNOWN, never as nothing: a
+    // reserve that guessed low would let the job past admission and into an uncatchable OOM.
+    try std.testing.expectEqual(std.math.maxInt(u64), junk_ref);
+    const png_ref = billRequest(&dir, &machine, abi.Str.of(
+        \\{"dit_streaming":true,"fast":true,"width":864,"height":480,"num_frames":56,"ref_images":["iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mMQEREBAAB8AD2sffR3AAAAAElFTkSuQmCC"]}
+    ));
+    try std.testing.expect(png_ref > fast);
     try std.testing.expect(up > fast);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -447,7 +758,7 @@ test "billRequest: an audio-only request is billed at the nine-step distilled re
         .num_layers = g.dit.num_layers,
         .hidden_size = g.dit.hidden_size,
         .steps = h3.AUDIO_ONLY_STEPS,
-        .rows = rows,
+        .rows = rows + h3.MAX_STREAM_PROMPT_TOKENS,
         .width = 864,
         .height = 480,
         .frames = shape.frame_count,
@@ -728,4 +1039,137 @@ test "h3 two-time packs: the schedule and gate come from config.json, and a grid
         "{\"two_time\":{\"gate\":0.25,\"default_steps\":2,\"sigma_grids\":{\"2\":[1.0,0.0,0.4]}}}",
         "{\"two_time\":{\"default_steps\":2,\"sigma_grids\":{\"2\":[1.0,0.4,0.0]}}}",
     }) |bad| try std.testing.expectError(error.BadPackConfig, geometry(a, bad));
+}
+
+test "billRequest: reference rows and read phase come from the payloads' own geometry" {
+    // The bill reads each payload's header the way the live path reads its pixels: an image's canvas
+    // follows `ref_image_size`, a video's its own /32 canvas and its aligned frame count, an audio's
+    // its WAV header, a ref-mod's its `refmod_meta`. Nothing here decodes a frame.
+    const a = std.testing.allocator;
+    const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mMQEREBAAB8AD2sffR3AAAAAElFTkSuQmCC";
+    // One 32 kHz stereo latent frame: 800 samples of PCM16, base64 as a request carries it.
+    const pcm = try a.alloc(f32, 1600);
+    defer a.free(pcm);
+    @memset(pcm, 0);
+    const wav_bytes = try wav.encodePcm16(a, pcm, 32000, 2);
+    defer a.free(wav_bytes);
+    const wav_b64 = try a.alloc(u8, std.base64.standard.Encoder.calcSize(wav_bytes.len));
+    defer a.free(wav_b64);
+    _ = std.base64.standard.Encoder.encode(wav_b64, wav_bytes);
+    // A RefMod is a safetensors file: 8 little-endian bytes of header length, then the JSON header its
+    // `__metadata__.refmod_meta` rides in.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const refmod_header =
+        \\{"latent":{"data_offsets":[0,1]},"__metadata__":{"refmod_meta":"{\"kind\":\"video\",\"latent_t\":2,\"latent_h\":4,\"latent_w\":4}"}}
+    ;
+    var refmod: std.ArrayList(u8) = .empty;
+    defer refmod.deinit(a);
+    try refmod.appendNTimes(a, 0, 8);
+    std.mem.writeInt(u64, refmod.items[0..8], refmod_header.len, .little);
+    try refmod.appendSlice(a, refmod_header);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "ref.safetensors", .data = refmod.items });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+
+    // A fake streamed pack: the VAE sizes are what the read phase opens, the headers price the DiT.
+    const Cfg = struct {
+        fn exists(_: ?*anyopaque, rel: abi.Str) callconv(.c) bool {
+            return std.mem.eql(u8, rel.slice(), "config.json") or std.mem.endsWith(u8, rel.slice(), ".safetensors");
+        }
+        fn read(_: ?*anyopaque, rel: abi.Str, buf: [*]u8, cap: usize, len: *usize) callconv(.c) abi.Verdict {
+            if (!std.mem.eql(u8, rel.slice(), "config.json")) return abi.Verdict.refuse(.failed, "missing");
+            const src = "{}";
+            if (src.len > cap) return abi.Verdict.refuse(.too_large, "config");
+            @memcpy(buf[0..src.len], src);
+            len.* = src.len;
+            return .ok;
+        }
+        fn header(_: ?*anyopaque, rel: abi.Str, buf: [*]u8, cap: usize, len: *usize) callconv(.c) abi.Verdict {
+            const src = if (std.mem.eql(u8, rel.slice(), "text_encoder.safetensors")) "{}" else
+                \\{"blocks.0.attn.qkv_proj.weight":{"data_offsets":[0,2147483648]}}
+            ;
+            if (src.len > cap) return .refuse(.too_large, "header");
+            @memcpy(buf[0..src.len], src);
+            len.* = src.len;
+            return .ok;
+        }
+        fn list(_: ?*anyopaque, rel: abi.Str, buf: [*]u8, cap: usize, len: *usize) callconv(.c) abi.Verdict {
+            if (rel.slice().len != 0) return abi.Verdict.refuse(.failed, "no folder");
+            const names = "transformer.safetensors\x00text_encoder.safetensors\x00video_vae.safetensors\x00audio_vae.safetensors\x00";
+            if (names.len > cap) return abi.Verdict.refuse(.too_large, "list");
+            @memcpy(buf[0..names.len], names);
+            len.* = names.len;
+            return .ok;
+        }
+        fn fileBytes(_: ?*anyopaque, rel: abi.Str) callconv(.c) u64 {
+            const n = rel.slice();
+            if (std.mem.eql(u8, n, "video_vae.safetensors")) return 4 << 30;
+            if (std.mem.eql(u8, n, "audio_vae.safetensors")) return 1 << 30;
+            if (std.mem.eql(u8, n, "transformer.safetensors")) return 30 << 30;
+            if (std.mem.eql(u8, n, "text_encoder.safetensors")) return 20 << 30;
+            return 0;
+        }
+    };
+    const dir: abi.PackDir = .{
+        .ctx = null,
+        .exists = Cfg.exists,
+        .read = Cfg.read,
+        .safetensors_header = Cfg.header,
+        .list = Cfg.list,
+        .file_bytes = Cfg.fileBytes,
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    const body = try std.fmt.allocPrint(ar,
+        \\{{"dit_streaming":true,"width":64,"height":64,"num_frames":56,"ref_images":["{s}"],
+        \\ "ref_videos":[{{"frames":["{s}","{s}","{s}","{s}","{s}"],"audio":"{s}"}}],"ref_audios":["{s}"]}}
+    , .{ png, png, png, png, png, png, wav_b64, wav_b64 });
+    var parsed = try std.json.parseFromSlice(std.json.Value, ar, body, .{});
+    defer parsed.deinit();
+    const bill = try refBill(ar, &dir, parsed.value.object, 64, 64, 56);
+    // 1x1 payloads all land on the 32-pixel canvas floor: 1 DiT row each, a 5-frame reference video is
+    // one latent frame's worth (2 latents at 1 row), and each audio clip is one latent audio frame's
+    // worth of 2 rows.
+    try std.testing.expectEqual(@as(u64, 7), bill.rows);
+    // Every live reference opens the VAE it encodes through, so the read phase is billed: a video's
+    // conv pass is a whole clip (17 frames) and it keeps two f32 copies, a still one.
+    try std.testing.expectEqual(@as(u64, 4 << 30), bill.encode.vae_bytes);
+    try std.testing.expectEqual(@as(u64, 1 << 30), bill.encode.audio_vae_bytes);
+    try std.testing.expectEqual(@as(u32, 17), bill.encode.clip_frames);
+
+    // A ref-mod latent adds rows only, from its own meta: 2 latent frames on a 4x4 latent grid, i.e.
+    // 2 x (2x2) DiT rows.
+    const modded = try std.fmt.allocPrint(ar, "{{\"ref_mod_paths\":[\"{s}/ref.safetensors\"]}}", .{path_buf[0..path_len]});
+    const mod_parsed = try std.json.parseFromSlice(std.json.Value, ar, modded, .{});
+    defer mod_parsed.deinit();
+    const mod_bill = try refBill(ar, &dir, mod_parsed.value.object, 512, 512, 56);
+    try std.testing.expectEqual(@as(u64, 8), mod_bill.rows);
+    try std.testing.expectEqual(@as(u64, 0), mod_bill.encode.vae_bytes);
+    try std.testing.expectEqual(@as(u64, 0), try stream_budget.refPhaseBytes(mod_bill.encode));
+    try std.testing.expectEqual(@as(u64, 0), mod_bill.encode.vision_rows);
+
+    // An unreadable payload and a payload that claims an impossible size are both unpriceable: the bill
+    // must never guess low. A body with no references bills nothing at all.
+    // A PNG whose IHDR claims a zero side: header arithmetic on it would divide by zero.
+    var zero_side: [24]u8 = @splat(0);
+    @memcpy(zero_side[0..8], &[_]u8{ 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A });
+    @memcpy(zero_side[12..16], "IHDR");
+    std.mem.writeInt(u32, zero_side[16..20], 0, .big);
+    std.mem.writeInt(u32, zero_side[20..24], 4, .big);
+    const zero_b64 = try ar.alloc(u8, std.base64.standard.Encoder.calcSize(zero_side.len));
+    _ = std.base64.standard.Encoder.encode(zero_b64, &zero_side);
+    const unpriceable = [_][]const u8{
+        "{\"ref_images\":[\"not base64 at all\"]}",
+        try std.fmt.allocPrint(ar, "{{\"ref_images\":[\"{s}\"]}}", .{zero_b64}),
+    };
+    for (unpriceable) |raw| {
+        const p = try std.json.parseFromSlice(std.json.Value, ar, raw, .{});
+        defer p.deinit();
+        try std.testing.expectError(error.UnpriceableRef, refBill(ar, &dir, p.value.object, 64, 64, 56));
+    }
+    const none = try refBill(ar, &dir, (try std.json.parseFromSlice(std.json.Value, ar, "{}", .{})).value.object, 64, 64, 56);
+    try std.testing.expectEqual(@as(u64, 0), none.rows);
+    try std.testing.expectEqual(@as(u64, 0), try stream_budget.refPhaseBytes(none.encode));
 }

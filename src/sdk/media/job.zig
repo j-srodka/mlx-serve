@@ -61,6 +61,11 @@ pub const Body = struct {
         return b.parsed.value.object.get(key);
     }
 
+    /// The whole body, for a caller that prices every member of a list (`ref_images`, `ref_videos`).
+    pub fn object(b: *const Body) std.json.ObjectMap {
+        return b.parsed.value.object;
+    }
+
     pub fn str(b: *const Body, key: []const u8) ?[]const u8 {
         const v = b.get(key) orelse return null;
         return if (v == .string) v.string else null;
