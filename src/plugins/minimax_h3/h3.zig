@@ -88,9 +88,9 @@ pub const FRAME_RESCALE: f64 = 5.0 / 3.0;
 pub const VISUAL_COND_TIMESTEP: f64 = 0.999;
 pub const AUDIO_COND_TIMESTEP: f64 = 1.0;
 
-pub const CANVAS_MULTIPLE: u32 = 32;
-pub const BASE_SHORT_EDGE: u32 = 768;
-pub const MAX_PIXELS: u32 = 768 * 1344;
+pub const CANVAS_MULTIPLE = geometry.CANVAS_MULTIPLE;
+pub const BASE_SHORT_EDGE = geometry.BASE_SHORT_EDGE;
+pub const MAX_PIXELS = geometry.MAX_PIXELS;
 pub const FPS = geometry.FPS;
 pub const AUDIO_LATENT_FPS = geometry.AUDIO_LATENT_FPS;
 
@@ -105,84 +105,17 @@ pub const PATCH_W = geometry.PATCH_W;
 
 // ── Frame ladder ────────────────────────────────────────────────────────────
 
-/// Snap DOWN to the same ladder, with the model's 5-frame floor. A ref2va
-/// reference video is TRIMMED rather than padded — the reference node drops
-/// frames off the end (`while n % 17 != 5: n -= 1`) because inventing frames
-/// for a reference would condition on content the user never supplied.
-pub fn alignRefFrameCount(n: u32) u32 {
-    if (n < 5) return 0; // below the floor: not a usable reference
-    var v = n;
-    while (v % 17 != 5) v -= 1;
-    return v;
-}
+pub const MIN_REF_VIDEO_FRAMES = geometry.MIN_REF_VIDEO_FRAMES;
+pub const alignRefFrameCount = geometry.alignRefFrameCount;
 
 // ── Canvas ──────────────────────────────────────────────────────────────────
 
-pub const Canvas = struct { w: u32, h: u32 };
-
-/// 768-short-edge canvas under the 768*1344 area cap, each axis rounded to 32.
-/// Note this UPSCALES a small input (640x480 -> 1024x768): it normalizes to the
-/// model's native short edge. Applied to ref2va REFERENCE videos only — the
-/// target canvas comes straight from the request.
-pub fn adaptCanvas(w: u32, h: u32) Canvas {
-    const fw: f64 = @floatFromInt(w);
-    const fh: f64 = @floatFromInt(h);
-    const ratio = fw / fh;
-    const base: f64 = @floatFromInt(BASE_SHORT_EDGE);
-    var nom_w: f64 = if (ratio >= 1.0) base * ratio else base;
-    var nom_h: f64 = if (ratio >= 1.0) base else base / ratio;
-
-    const cap: f64 = @floatFromInt(MAX_PIXELS);
-    if (nom_w * nom_h > cap) {
-        const s = @sqrt(cap / (nom_w * nom_h));
-        nom_w *= s;
-        nom_h *= s;
-    }
-    const m: f64 = @floatFromInt(CANVAS_MULTIPLE);
-    return .{
-        .w = @max(CANVAS_MULTIPLE, @as(u32, @intFromFloat(roundHalfEven(nom_w / m) * m))),
-        .h = @max(CANVAS_MULTIPLE, @as(u32, @intFromFloat(roundHalfEven(nom_h / m) * m))),
-    };
-}
-
-/// ref2va reference-image sizing. `match` scales (DOWN only) to the
-/// generation's pixel AREA; `max` scales to a 2048 short edge for identity
-/// fidelity. Reference tokens ride through EVERY sampling step, so `max` is
-/// several times slower — that is a user-facing fact, not an implementation
-/// detail, and the request docs say so.
-pub const RefImageSizing = enum { match, max };
-pub const REF_IMAGE_SHORT_EDGE: u32 = 2048;
-
-fn snap32(v: f64) u32 {
-    const m: f64 = @floatFromInt(CANVAS_MULTIPLE);
-    const r = roundHalfEven(v / m) * m;
-    return @max(CANVAS_MULTIPLE, @as(u32, @intFromFloat(r)));
-}
-
-/// The canvas a reference IMAGE is resized to before it is VAE-encoded and fed
-/// to the vision tower. Never upscales (`min(1.0, …)`) — inventing detail for
-/// a reference is worse than giving the model fewer tokens.
-pub fn refImageCanvas(w: u32, h: u32, gen_w: u32, gen_h: u32, mode: RefImageSizing) Canvas {
-    const fw: f64 = @floatFromInt(w);
-    const fh: f64 = @floatFromInt(h);
-    const scale = switch (mode) {
-        .match => @min(1.0, @sqrt((@as(f64, @floatFromInt(gen_w)) * @as(f64, @floatFromInt(gen_h))) / (fw * fh))),
-        .max => @min(1.0, @as(f64, @floatFromInt(REF_IMAGE_SHORT_EDGE)) / @as(f64, @floatFromInt(@min(w, h)))),
-    };
-    return .{ .w = snap32(fw * scale), .h = snap32(fh * scale) };
-}
-
-/// The canvas a reference VIDEO is resized to. `adaptCanvas` normalizes to the
-/// model's 768 short edge, which UPSCALES a small clip; the reference node
-/// declines that and falls back to plain /32 rounding, so a reference video is
-/// never enlarged.
-pub fn refVideoCanvas(w: u32, h: u32) Canvas {
-    const c = adaptCanvas(w, h);
-    if (w * h < c.w * c.h) {
-        return .{ .w = snap32(@floatFromInt(w)), .h = snap32(@floatFromInt(h)) };
-    }
-    return c;
-}
+pub const Canvas = geometry.Canvas;
+pub const adaptCanvas = geometry.adaptCanvas;
+pub const RefImageSizing = geometry.RefImageSizing;
+pub const REF_IMAGE_SHORT_EDGE = geometry.REF_IMAGE_SHORT_EDGE;
+pub const refImageCanvas = geometry.refImageCanvas;
+pub const refVideoCanvas = geometry.refVideoCanvas;
 
 // ── ref2va request resolution ───────────────────────────────────────────────
 //
@@ -192,13 +125,10 @@ pub fn refVideoCanvas(w: u32, h: u32) Canvas {
 // references as `<Picture i>` / `<Video k>` / `<Audio j>`. Kept separate from
 // any decoding so it can be tested without pixels.
 
-pub const MAX_REF_IMAGES: usize = 9;
-pub const MAX_REF_VIDEOS: usize = 3;
-pub const MAX_REF_AUDIOS: usize = 3;
-/// MiniMax's own limit is 12 files ACROSS all types, which the three per-type
-/// caps do not express — they sum to 15, so a set can clear every one of them
-/// and still be a set the model was never given.
-pub const MAX_REF_TOTAL: usize = 12;
+pub const MAX_REF_IMAGES = geometry.MAX_REF_IMAGES;
+pub const MAX_REF_VIDEOS = geometry.MAX_REF_VIDEOS;
+pub const MAX_REF_AUDIOS = geometry.MAX_REF_AUDIOS;
+pub const MAX_REF_TOTAL = geometry.MAX_REF_TOTAL;
 
 /// Per-request caps for `resolveRefs`. Ref2VA **generation** uses
 /// `RefLimits.generation` (MiniMax card). `/v1/video/refmods` still-image extract
@@ -226,8 +156,6 @@ pub const RefLimits = struct {
 };
 /// The reference node's floor: below 5 frames (~0.2 s at 24 fps) there is not
 /// one latent frame to condition on.
-pub const MIN_REF_VIDEO_FRAMES: u32 = 5;
-
 /// Why a reference set cannot be served. Every arm is a NAMED 400 — a silently
 /// dropped reference is worse than a refusal, because the generation succeeds
 /// and simply ignores what the user asked it to follow.
@@ -252,60 +180,16 @@ pub const RefReject = enum {
 };
 
 /// One reference as the REQUEST describes it, before anything is decoded.
-pub const RefInput = struct {
-    kind: enum { image, video, audio },
-    /// image / video: the supplied pixel dimensions.
-    w: u32 = 0,
-    h: u32 = 0,
-    /// video: how many source frames were supplied (at 24 fps).
-    frames: u32 = 0,
-    /// audio (standalone, or a video's soundtrack): samples AT THE VAE's
-    /// 32 kHz rate, i.e. after any resample.
-    audio_samples: u32 = 0,
-    /// video only: index into the request's `ref_video_audios`, if one was
-    /// supplied for this video.
-    soundtrack_samples: ?u32 = null,
-};
+pub const RefInput = geometry.RefInput;
 
 /// A reference resolved to everything the layout, the presentation and the
 /// encoders need.
-pub const ResolvedRef = struct {
-    kind: enum { image, video, audio },
-    /// 1-based and PER TYPE: the prompt says `<Picture 2>` for the second
-    /// image even if a video came between them.
-    ordinal: u32,
-    /// Index back into the request's own per-type list, so the caller can find
-    /// the bytes it must decode.
-    src_index: usize,
-    canvas: Canvas = .{ .w = 0, .h = 0 },
-    /// video: frames after snapping DOWN to the 17k+5 ladder.
-    frames: u32 = 0,
-    latent_t: u32 = 0,
-    latent_h: u32 = 0,
-    latent_w: u32 = 0,
-    /// Latent audio frames: a video's soundtrack or a standalone audio.
-    audio_t: u32 = 0,
-    /// The `<Audio j>` ordinal a video's soundtrack takes — a soundtrack is
-    /// LABELLED like a standalone audio and shares its counter.
-    audio_ordinal: u32 = 0,
-};
+pub const ResolvedRef = geometry.ResolvedRef;
 
 /// The DiT block a resolved reference becomes. `resolveRefs` builds its own
 /// `blocks` through this, so the generation path can go ref -> block without a
 /// second mapping that could drift from it.
-pub fn refBlockFor(r: ResolvedRef) RefBlock {
-    return switch (r.kind) {
-        .image => .{ .kind = .image, .latent_h = r.latent_h, .latent_w = r.latent_w },
-        .audio => .{ .kind = .audio, .audio_t = r.audio_t },
-        .video => .{
-            .kind = .video,
-            .latent_t = r.latent_t,
-            .latent_h = r.latent_h,
-            .latent_w = r.latent_w,
-            .audio_t = r.audio_t,
-        },
-    };
-}
+pub const refBlockFor = geometry.refBlockFor;
 
 pub const RefResolution = struct {
     allocator: std.mem.Allocator,
@@ -320,10 +204,7 @@ pub const RefResolution = struct {
 
 /// Latent audio frames for a sample count — the encoder right-pads to a whole
 /// frame, so this rounds UP.
-fn audioLatentFrames(samples: u32) u32 {
-    const hop: u32 = 800; // minimax_h3_audio.HOP_LENGTH
-    return (samples + hop - 1) / hop;
-}
+pub const audioLatentFrames = geometry.audioLatentFrames;
 
 /// Resolve a request's references into presentation order and DiT blocks.
 ///
@@ -446,18 +327,6 @@ pub fn qwenSampledFrames(aligned_frames: u32) u32 {
     return (aligned_frames + stride - 1) / stride;
 }
 
-/// Python's `round`, i.e. half-to-even — NOT Zig's `@round`, which rounds half
-/// away from zero. `nom_w / 32` can land exactly on .5 (a 1360-wide nominal
-/// canvas gives 42.5), and there the two disagree by a whole 32-pixel step.
-/// Inputs here are non-negative, which is what keeps this simple.
-fn roundHalfEven(x: f64) f64 {
-    const fl = @floor(x);
-    const frac = x - fl;
-    if (frac > 0.5) return fl + 1;
-    if (frac < 0.5) return fl;
-    return if (@mod(fl, 2.0) == 0.0) fl else fl + 1;
-}
-
 // ── Dual sigma schedule ─────────────────────────────────────────────────────
 
 /// Map a sigma from one shifted schedule to another through the shared base
@@ -574,18 +443,7 @@ pub const KeyframeAnchor = enum { first, last };
 /// images → videos → standalone audio, and a video's soundtrack packs
 /// immediately BEFORE its own video rows (sharing the block's cursor origin),
 /// which is why a soundtracked video is one block and not two.
-pub const RefBlock = struct {
-    kind: enum { image, audio, video },
-    /// image / video: the block's OWN latent grid, which need not match the
-    /// target's — every reference carries its own aspect.
-    latent_h: u32 = 0,
-    latent_w: u32 = 0,
-    /// video only.
-    latent_t: u32 = 0,
-    /// Audio latent frames: a video block's soundtrack, or a standalone audio.
-    /// Zero means the block contributes no audio rows at all.
-    audio_t: u32 = 0,
-};
+pub const RefBlock = geometry.RefBlock;
 
 /// Static packed-sequence structure for one shape + conditioning signature.
 ///
@@ -978,10 +836,7 @@ pub const PackedLayout = struct {
     }
 };
 
-/// Rows one latent frame of a reference block contributes.
-fn refFrameRows(b: RefBlock) u32 {
-    return (b.latent_h / PATCH_H) * (b.latent_w / PATCH_W);
-}
+const refFrameRows = geometry.refFrameRows;
 
 /// A reference block's OWN area-normalized position axes. Every reference keeps
 /// its own aspect, so it cannot borrow the target's grid — the coordinates are
@@ -5421,22 +5276,7 @@ pub fn refCompatError(
 }
 
 /// DiT rows ref2va blocks add beyond the target-only `config.requestRows` estimate.
-pub fn refCondRows(refs: []const RefBlock) u64 {
-    var n: u64 = 0;
-    for (refs) |b| {
-        switch (b.kind) {
-            .image => n += refFrameRows(b),
-            .audio => {
-                if (b.audio_t > 0) n += b.audio_t * 2;
-            },
-            .video => {
-                if (b.audio_t > 0) n += b.audio_t * 2;
-                n += b.latent_t * refFrameRows(b);
-            },
-        }
-    }
-    return n;
-}
+pub const refCondRows = geometry.refCondRows;
 
 pub fn latentPinWindowError(
     latent_prefix_frames: u32,

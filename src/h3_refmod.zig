@@ -11,60 +11,15 @@ const testing = std.testing;
 pub const LATENT_C: u32 = 24;
 pub const AUDIO_LATENT_C: u32 = minimax_h3_audio.VAE_LATENT_CHANNELS;
 pub const AUDIO_STEREO: u32 = 2;
-pub const META_KEY: []const u8 = "refmod_meta";
 pub const TENSOR_KEY: []const u8 = "latent";
 
-pub const Meta = struct {
-    kind: enum { image, video, audio },
-    latent_t: u32,
-    latent_h: u32,
-    latent_w: u32,
-    canvas_w: u32,
-    canvas_h: u32,
-    mode: []const u8 = "encode",
-    /// Source frames when `kind == .video` (stacked stills along T).
-    source_frames: u32 = 0,
-
-    pub fn condVisualTokens(self: Meta) u32 {
-        if (self.kind == .audio) return 0;
-        const rows = (self.latent_h / minimax_h3.PATCH_H) * (self.latent_w / minimax_h3.PATCH_W);
-        return switch (self.kind) {
-            .image => rows,
-            .video => self.latent_t * rows,
-            .audio => 0,
-        };
-    }
-
-    pub fn toResolvedRef(self: Meta, ordinal: u32, src_index: usize) minimax_h3.ResolvedRef {
-        const canvas = minimax_h3.Canvas{ .w = self.canvas_w, .h = self.canvas_h };
-        return switch (self.kind) {
-            .audio => .{
-                .kind = .audio,
-                .ordinal = ordinal,
-                .src_index = src_index,
-                .audio_t = self.latent_t,
-            },
-            .image => .{
-                .kind = .image,
-                .ordinal = ordinal,
-                .src_index = src_index,
-                .canvas = canvas,
-                .latent_h = self.latent_h,
-                .latent_w = self.latent_w,
-            },
-            .video => .{
-                .kind = .video,
-                .ordinal = ordinal,
-                .src_index = src_index,
-                .canvas = canvas,
-                .frames = if (self.source_frames != 0) self.source_frames else self.latent_t,
-                .latent_t = self.latent_t,
-                .latent_h = self.latent_h,
-                .latent_w = self.latent_w,
-            },
-        };
-    }
-};
+pub const Meta = meta_Mod.Meta;
+pub const META_KEY: []const u8 = meta_Mod.META_KEY;
+const parseMetaJson = meta_Mod.parseMetaJson;
+pub const formatMetaJson = meta_Mod.formatMetaJson;
+const meta_Mod = @import("h3_refmod_meta.zig");
+/// `__metadata__.refmod_meta` out of a safetensors header, without loading its tensors.
+pub const metaFromHeader = meta_Mod.metaFromHeader;
 
 pub const Loaded = struct {
     meta: Meta,
@@ -93,70 +48,6 @@ pub const LoadError = error{
     OutOfMemory,
     MlxError,
 };
-
-fn parseMetaJson(allocator: std.mem.Allocator, raw: []const u8) !Meta {
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
-    defer parsed.deinit();
-    const obj = parsed.value.object;
-
-    const kind_str = obj.get("kind") orelse return error.BadMetaJson;
-    if (kind_str != .string) return error.BadMetaJson;
-    const kind: @TypeOf(@as(Meta, undefined).kind) = if (std.mem.eql(u8, kind_str.string, "video"))
-        .video
-    else if (std.mem.eql(u8, kind_str.string, "image"))
-        .image
-    else if (std.mem.eql(u8, kind_str.string, "audio"))
-        .audio
-    else
-        return error.BadMetaJson;
-
-    const lt = jsonU32(obj, "latent_t") orelse return error.BadMetaJson;
-    const lh = jsonU32(obj, "latent_h") orelse if (kind == .audio) 0 else return error.BadMetaJson;
-    const lw = jsonU32(obj, "latent_w") orelse if (kind == .audio) 0 else return error.BadMetaJson;
-    // Community Comfy packs (e.g. malcolmrey) omit canvas_*; infer from VAE /16.
-    const cw = jsonU32(obj, "canvas_w") orelse if (kind == .audio) 0 else lw * minimax_h3.VAE_SPATIAL;
-    const ch = jsonU32(obj, "canvas_h") orelse if (kind == .audio) 0 else lh * minimax_h3.VAE_SPATIAL;
-    const mode = if (obj.get("mode")) |m| switch (m) {
-        .string => m.string,
-        else => "encode",
-    } else "encode";
-    const sf = jsonU32(obj, "source_frames") orelse 0;
-
-    if (lt == 0) return error.BadMetaJson;
-    if (kind != .audio and (lh == 0 or lw == 0 or cw == 0 or ch == 0)) return error.BadMetaJson;
-    return .{
-        .kind = kind,
-        .latent_t = lt,
-        .latent_h = lh,
-        .latent_w = lw,
-        .canvas_w = cw,
-        .canvas_h = ch,
-        .mode = mode,
-        .source_frames = sf,
-    };
-}
-
-fn jsonU32(obj: std.json.ObjectMap, key: []const u8) ?u32 {
-    const v = obj.get(key) orelse return null;
-    return switch (v) {
-        .integer => |i| if (i >= 0) @intCast(i) else null,
-        .float => |f| if (f >= 0) @intFromFloat(f) else null,
-        else => null,
-    };
-}
-
-pub fn formatMetaJson(allocator: std.mem.Allocator, meta: Meta) ![]u8 {
-    return std.fmt.allocPrint(allocator, "{{\"kind\":\"{s}\",\"latent_t\":{d},\"latent_h\":{d},\"latent_w\":{d},\"canvas_w\":{d},\"canvas_h\":{d},\"mode\":\"{s}\",\"source_frames\":{d}}}", .{
-        @tagName(meta.kind),
-        meta.latent_t,
-        meta.latent_h,
-        meta.latent_w,
-        meta.canvas_w,
-        meta.canvas_h,
-        meta.mode,
-        meta.source_frames,
-    });
-}
 
 pub fn validateAbsoluteSafetensorsPath(io: std.Io, path: []const u8) LoadError!void {
     if (path.len == 0 or !std.fs.path.isAbsolute(path)) return error.BadPath;
