@@ -186,9 +186,9 @@ pub fn payloadTooLargeMessage(buf: []u8, got: usize, cap: usize) []const u8 {
 /// can (a pack that cannot serve a flag refuses that request by name).
 pub fn healthBody(upscale_weights_present: bool) []const u8 {
     return if (upscale_weights_present)
-        "{\"status\":\"ok\",\"latent_suffix\":true,\"ref_latent_out\":true,\"ref_pins\":true,\"latent_refine\":true,\"refine_pins\":true,\"refine_refs\":true,\"latent_upscale_only\":true,\"latent_upscale\":true,\"encode_only\":true,\"edit_mask\":true,\"audio_only\":true,\"late_pin\":true,\"pin_output_flag\":true,\"pin_noise\":true,\"dit_streaming\":true,\"token_reduction\":true}"
+        "{\"status\":\"ok\",\"latent_suffix\":true,\"ref_latent_out\":true,\"ref_pins\":true,\"latent_refine\":true,\"refine_pins\":true,\"refine_refs\":true,\"latent_upscale_only\":true,\"latent_upscale\":true,\"encode_only\":true,\"edit_mask\":true,\"audio_only\":true,\"late_pin\":true,\"pin_output_flag\":true,\"pin_noise\":true,\"dit_streaming\":true,\"dit_streaming_refs\":true,\"token_reduction\":true}"
     else
-        "{\"status\":\"ok\",\"latent_suffix\":true,\"ref_latent_out\":true,\"ref_pins\":true,\"latent_refine\":true,\"refine_pins\":true,\"refine_refs\":true,\"latent_upscale_only\":true,\"latent_upscale\":false,\"encode_only\":true,\"edit_mask\":true,\"audio_only\":true,\"late_pin\":true,\"pin_output_flag\":true,\"pin_noise\":true,\"dit_streaming\":true,\"token_reduction\":true}";
+        "{\"status\":\"ok\",\"latent_suffix\":true,\"ref_latent_out\":true,\"ref_pins\":true,\"latent_refine\":true,\"refine_pins\":true,\"refine_refs\":true,\"latent_upscale_only\":true,\"latent_upscale\":false,\"encode_only\":true,\"edit_mask\":true,\"audio_only\":true,\"late_pin\":true,\"pin_output_flag\":true,\"pin_noise\":true,\"dit_streaming\":true,\"dit_streaming_refs\":true,\"token_reduction\":true}";
 }
 
 pub fn handleConnection(
@@ -828,6 +828,7 @@ test "routeExists answers endpoint existence without consulting the model" {
 
 test "/health advertises the DiT streaming and token reduction flags" {
     // Both are H3 body flags this binary serves; a pack that cannot take one refuses it by name.
+    // `dit_streaming_refs` tells a streamed render's client whether references are priced at all.
     // A client that probes before sending one reads an omitted flag as a server without the feature.
     for ([_]bool{ true, false }) |upscale_present| {
         const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, healthBody(upscale_present), .{});
@@ -835,6 +836,9 @@ test "/health advertises the DiT streaming and token reduction flags" {
         const obj = parsed.value.object;
         try std.testing.expectEqual(true, obj.get("dit_streaming").?.bool);
         try std.testing.expectEqual(true, obj.get("token_reduction").?.bool);
+        // A streamed render takes reference images, video and audio (priced from their own payloads);
+        // a server without this flag refuses them by name.
+        try std.testing.expectEqual(true, obj.get("dit_streaming_refs").?.bool);
     }
 }
 

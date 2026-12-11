@@ -41,6 +41,10 @@ A two-time pack samples only its trained step counts (`two_time.sigma_grids`), d
 - A request is billed on its OWN sequence (`requestRows` x `ROW_BYTES` + the fast recipe's attention cache): it prices
   the resident plan, and the staged plan's DiT stage is refused by name before any stage loads (Metal OOM is
   uncatchable). Live RAM comes from `Request.machine`.
+- A streamed request prices its references too: `refCondRows` rows (condition rows ride every step) plus the read
+  phase that encodes them (`stream_budget.RefEncode`, one pass of its own before the text encoder). `config.refBill`
+  derives both from the BODY — `ref_images`/`ref_videos`/`ref_audios` from each payload's own header, `ref_mod_paths`
+  from its `refmod_meta` — so the scheduler's reserve and the step's estimate cannot disagree.
 - A resident DiT skips the AdaLN precompute and keeps its adapters in the cache (`h3.Resident`): precompute frees the
   modulation weights for ONE schedule. Residency is all-or-nothing; another load releases it before refusing.
 - A refine's carried init audio is captured AFTER the pin splice: each step restores it whole, in packed pin layout; `from_step` defers that restore, `output:false` cuts pin rows from decode/`latent_out` only.
