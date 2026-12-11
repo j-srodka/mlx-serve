@@ -96,8 +96,8 @@ test "admission: actual passes must fit the scheduler reserve including auxiliar
     var fixture = try RealBudgetFixture.init(std.testing.allocator);
     defer std.testing.allocator.free(fixture.dit);
     const dir = fixture.dir();
-    const real = try config.streamingBudget(&dir, .{ .rows = rows, .width = 2048, .height = 2048, .frames = 5 });
     const machine: @import("../../abi/media.zig").Machine = .{};
+    const real = try config.streamingBudget(&dir, .{ .rows = rows, .width = 2048, .height = 2048, .frames = 5, .working_bytes = config.workingBytes(&machine) });
     const published = config.billRequest(&dir, &machine, .of("{\"dit_streaming\":true,\"fast\":false,\"width\":2048,\"height\":2048,\"num_frames\":5}"));
     try std.testing.expectEqual(real.reserve_bytes, published);
     try std.testing.expect(real.peak_bytes > 19 * gib);
@@ -224,10 +224,15 @@ fn realReserveRegression(lora_bytes: u64, steps: u32) !void {
     const machine: @import("../../abi/media.zig").Machine = .{};
     const reserved = config.billRequest(&dir, &machine, .of(body));
     const rows = config.requestRows(864, 480, 56, 0);
-    const e = try config.streamingBudget(&dir, .{ .rows = rows, .width = 864, .height = 480, .frames = 56, .steps = steps, .lora_bytes = lora_bytes });
+    const e = try config.streamingBudget(&dir, .{ .rows = rows, .width = 864, .height = 480, .frames = 56, .steps = steps, .lora_bytes = lora_bytes, .working_bytes = config.workingBytes(&machine) });
     try checkReserve(e.peak_bytes, 0, reserved);
-    try std.testing.expect(e.peak_bytes < 12 * gib);
-    try std.testing.expectApproxEqAbs(@as(f64, 8.8340175931), e.peak_gib, 1e-9);
+    // 8.834 GiB of arrays plus the working set every pass carries. This fixture's machine snapshot reports
+    // no RAM (`Machine{}`), so that term is the driver allowance alone; a process that set
+    // MLX_SERVE_CACHE_LIMIT adds the pool on top, and neither figure may move this pin.
+    const working = config.workingBytes(&machine);
+    const working_gib = @as(f64, @floatFromInt(working)) / @as(f64, @floatFromInt(gib));
+    try std.testing.expectApproxEqAbs(8.8340175931 + working_gib * 1.10, e.peak_gib, 1e-9);
+    try std.testing.expect(e.peak_bytes < 12 * gib + working);
     try std.testing.expectEqual(e.reserve_bytes, reserved);
     try std.testing.expectEqual(@as(u64, 14777059904), e.footprint.non_block_bytes);
     try std.testing.expectEqual(@as(u64, 13858876416), e.footprint.adaln_bytes);

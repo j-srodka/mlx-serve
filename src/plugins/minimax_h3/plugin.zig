@@ -991,6 +991,7 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
                 .auxiliary_bytes = up_ws +| config.sidecarBytes(b.object()),
                 .te = config.stream_budget.teDims(e.geometry.te),
                 .refs = ref_encode,
+                .working_bytes = config.workingBytes(req.machine orelse &e.machine),
             }) catch return Verdict.named(.unsupported, "streamed checkpoint headers could not be priced");
             const reserve = config.billRequest(dir, &e.machine, req.body);
             admission_mod.checkReserve(streamed_estimate.?.peak_bytes, up_ws +| config.sidecarBytes(b.object()), reserve) catch
@@ -1428,9 +1429,15 @@ fn runEncodeOnly(e: *Engine, req: *const abi.Request, b: *const job.Body, width:
     const path = e.path("video_vae.safetensors") catch return Verdict.refuse(.busy, "out of memory");
     defer gpa.free(path);
     var weights = model_mod.loadWeightsSingleFile(gpa, path) catch return job.failure(error.FileNotFound, "MiniMax-H3: video VAE missing");
-    defer weights.deinit();
+    var weights_live = true;
+    defer if (weights_live) weights.deinit();
     var enc = vae_mod.Encoder.load(gpa, &weights, s) catch return job.failure(error.OutOfMemory, "MiniMax-H3: VAE load failed");
     defer enc.deinit();
+    // Same as the streamed path: materialise the encoder's copies, then drop the whole-file map. Held to
+    // the function's exit it would sit under the encode's patch matrix for the whole clip.
+    mlx.evalFields(enc) catch return job.failure(error.OutOfMemory, "MiniMax-H3: VAE weights could not be evaluated");
+    weights.deinit();
+    weights_live = false;
     const video = enc.encodeVideo(pixels, gpa, s) catch return job.failure(error.OutOfMemory, "MiniMax-H3: VAE encode failed");
     defer _ = mlx.mlx_array_free(video);
     var audio: mlx.mlx_array = undefined;
@@ -1579,9 +1586,14 @@ fn runRefmodsExtract(e: *Engine, req: *const abi.Request) Verdict {
     const vae_path = e.path("video_vae.safetensors") catch return Verdict.refuse(.busy, "out of memory");
     defer gpa.free(vae_path);
     var vw = model_mod.loadWeightsSingleFile(gpa, vae_path) catch return job.failure(error.FileNotFound, "MiniMax-H3 refmods: video VAE missing");
-    defer vw.deinit();
+    var vw_live = true;
+    defer if (vw_live) vw.deinit();
     var enc = vae_mod.Encoder.load(gpa, &vw, s) catch return job.failure(error.OutOfMemory, "MiniMax-H3 refmods: VAE load failed");
     defer enc.deinit();
+    // Materialise the copies, then drop the whole-file map before the clip's patch matrix is built.
+    mlx.evalFields(enc) catch return job.failure(error.OutOfMemory, "MiniMax-H3 refmods: VAE weights could not be evaluated");
+    vw.deinit();
+    vw_live = false;
 
     var lat_parts: std.ArrayList(mlx.mlx_array) = .empty;
     defer {

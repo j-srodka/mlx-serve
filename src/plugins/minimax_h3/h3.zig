@@ -5918,6 +5918,10 @@ fn generateOne(
                 var vw0 = try model_mod.loadWeightsSingleFile(allocator, paths.vae);
                 defer vw0.deinit();
                 enc = try vae_mod.Encoder.load(allocator, &vw0, s);
+                // The encoder copies and upcasts every tensor it keeps, lazily: evaluate those copies while
+                // the file map is still open, so the map's whole-file bytes are released BEFORE the encode
+                // loop instead of staying alive as the copies' unevaluated source.
+                try mlx.evalFields(enc.?);
             }
             if (req.keyframes.len > 0) {
                 for (req.keyframes, 0..) |kf, ki| {
@@ -6907,9 +6911,15 @@ fn generateOne(
     if (progress) |p| p.emit("Decoding video", req.steps, req.steps);
     _ = phase_timer.lapMs();
     var vw = try model_mod.loadWeightsSingleFile(allocator, paths.vae);
-    defer vw.deinit();
+    var vw_live = true;
+    defer if (vw_live) vw.deinit();
     var dec = try vae_mod.Decoder.load(allocator, &vw, req.geometry.vae, dt, s);
     defer dec.deinit();
+    // Same as the encoder: materialize the decoder's copies while the map is open, then drop the whole-file
+    // map. Left to the function's exit, the map doubles the decode pass's residency for the whole decode.
+    try mlx.evalFields(dec);
+    vw.deinit();
+    vw_live = false;
     const pixels = try vae_mod.decode(&dec, zlat, allocator, s);
     errdefer _ = mlx.mlx_array_free(pixels);
     try mlx.check(mlx.mlx_array_eval(pixels));

@@ -1571,6 +1571,10 @@ pub const Encoder = struct {
                 _ = mlx.mlx_array_free(h);
                 h = nh;
             }
+            // Evaluate at each level boundary so one tile's graph stays shallow: the widest moment is a single
+            // conv's patch matrix (billed as `stream_budget.VAE_CONV_TAPS`), not six levels of it stacked. The
+            // values are identical either way.
+            try mlx.check(mlx.mlx_array_eval(h));
         }
         // `h` owns the live value throughout; the errdefer above frees it
         // exactly once on any error path.

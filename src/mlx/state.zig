@@ -5,40 +5,13 @@ const env = @import("../env.zig");
 const mlx = @import("ffi.zig");
 const log = @import("../sdk/util/log.zig");
 const metrics = @import("../sdk/util/system.zig");
+const ram = @import("../sdk/util/ram.zig");
 const testing = std.testing;
 
-/// PURE (unit-testable): the cap to put on MLX's reclaimable buffer pool for a
-/// machine with `total_ram` bytes of physical memory. 0 when the RAM query
-/// failed — never clamp on bad data.
-///
-/// MLX's own default is `min(1.5 x working_set, 0.95 x RAM)` with a GC limit at
-/// `0.95 x working_set` (`backend/metal/allocator.cpp`) — ~121 GB / ~91 GB on a
-/// 128 GB Mac, i.e. it does not trim until the machine is already dead. Freed
-/// buffers are parked in that pool instead of going back to the OS, so anything
-/// that frees never-repeating sizes in a loop (KV growth, decode transients)
-/// grows the process footprint without moving `active_bytes` at all. Issue #110:
-/// 81.4 GB in Activity Monitor against 19.6 GB in the panel.
-///
-/// RAM/16 is big enough for the step-to-step buffer reuse the pool exists for
-/// (8 GB on a 128 GB Mac) and small enough that it can never be the footprint.
-/// The 2 GB floor keeps 8/16 GB machines from thrashing the allocator.
-pub fn mlxCacheLimitBytes(total_ram: u64) u64 {
-    if (total_ram == 0) return 0;
-    const GB: u64 = 1 << 30;
-    return @max(2 * GB, @min(8 * GB, total_ram / 16));
-}
-
-/// PURE: resolve the cap from `MLX_SERVE_CACHE_LIMIT` (bytes) over the
-/// RAM-proportional default. `0` means "leave MLX's default alone" — the
-/// same-boot A/B off-switch. Anything unparseable falls through to the default
-/// rather than silently disabling the cap.
-pub fn mlxCacheLimitFromEnv(raw: ?[]const u8, total_ram: u64) u64 {
-    if (raw) |v| {
-        const trimmed = std.mem.trim(u8, v, " \t\r\n");
-        if (std.fmt.parseInt(u64, trimmed, 10) catch null) |n| return n;
-    }
-    return mlxCacheLimitBytes(total_ram);
-}
+/// The cap formula and its env override are pure and live in `sdk/util/ram.zig`: a plugin's `config.zig`
+/// prices the same working set and may not reach MLX.
+pub const mlxCacheLimitBytes = ram.mlxCacheLimitBytes;
+pub const mlxCacheLimitFromEnv = ram.cacheLimitFromEnv;
 
 /// Impure wrapper: apply the cap to the live MLX allocator. Called ONCE from
 /// `main()`, above every subcommand branch — not per serve path, because a

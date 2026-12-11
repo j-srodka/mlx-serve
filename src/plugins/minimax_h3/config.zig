@@ -11,6 +11,7 @@ const h3 = @import("geometry.zig");
 const vision = @import("vision.zig");
 const wav = @import("../../sdk/media/wav.zig");
 const refmod_meta = @import("../../h3_refmod_meta.zig");
+const sdk_ram = @import("../../sdk/util/ram.zig");
 pub const stream_budget = @import("stream_budget.zig");
 
 pub const plugin = @import("../../sdk/plugin.zig").Plugin{
@@ -614,9 +615,15 @@ fn billRows(target_rows: u64, ref_rows: u64) u64 {
     return std.math.add(u64, with_refs, h3.MAX_STREAM_PROMPT_TOKENS) catch std.math.maxInt(u64);
 }
 
+/// The memory a streamed render holds beyond its arrays, from the machine snapshot the step reads too:
+/// MLX's pool cap follows the same RAM figure the engine applied its cap from (`sdk/util/ram.zig`).
+pub fn workingBytes(m: *const abi.Machine) u64 {
+    return sdk_ram.streamWorkingBytes(env.span(.MLX_SERVE_CACHE_LIMIT), m.ram_total);
+}
+
 /// Scheduler reserve. Legacy bodies reserve nothing (the step refuses a canvas that does not fit).
 /// `dit_streaming` reserves the streamed preflight, plus the fast recipe's broadcast cache.
-pub fn billRequest(dir: *const abi.PackDir, _: *const abi.Machine, body: abi.Str) callconv(.c) u64 {
+pub fn billRequest(dir: *const abi.PackDir, m: *const abi.Machine, body: abi.Str) callconv(.c) u64 {
     if (body.len == 0) return 0;
     var cfg_buf: [1 << 20]u8 = undefined;
     var why: abi.Verdict = .{};
@@ -657,7 +664,7 @@ pub fn billRequest(dir: *const abi.PackDir, _: *const abi.Machine, body: abi.Str
     if (!turbo) lora = 0;
     lora += bodyLoraBytes(o);
     const up = std.math.add(u64, if (o.get("latent_upscale") != null) upscaleWorkingSet(height / h3.VAE_SPATIAL, width / h3.VAE_SPATIAL, shape.latent_t) else 0, sidecarBytes(o)) catch return std.math.maxInt(u64);
-    const estimate = streamingBudget(dir, .{ .num_layers = g.dit.num_layers, .hidden_size = g.dit.hidden_size, .steps = steps, .rows = rows, .width = width, .height = height, .frames = shape.frame_count, .lora_bytes = lora, .bcast_row_bytes = bcast_row, .auxiliary_bytes = up, .te = stream_budget.teDims(g.te), .refs = refs.encode }) catch return std.math.maxInt(u64);
+    const estimate = streamingBudget(dir, .{ .num_layers = g.dit.num_layers, .hidden_size = g.dit.hidden_size, .steps = steps, .rows = rows, .width = width, .height = height, .frames = shape.frame_count, .lora_bytes = lora, .bcast_row_bytes = bcast_row, .auxiliary_bytes = up, .te = stream_budget.teDims(g.te), .refs = refs.encode, .working_bytes = workingBytes(m) }) catch return std.math.maxInt(u64);
     return estimate.reserve_bytes;
 }
 
@@ -748,7 +755,7 @@ test "billRequest: dit_streaming fast bills the broadcast cache above turbo" {
     const shape = h3.temporalShape(56);
     const rows = requestRows(864, 480, shape.frame_count, 0);
     // The bill carries the prompt's ceiling rows on top of the canvas rows.
-    const preflight = try streamingBudget(&dir, .{ .num_layers = g.dit.num_layers, .hidden_size = g.dit.hidden_size, .rows = rows + h3.MAX_STREAM_PROMPT_TOKENS, .width = 864, .height = 480, .frames = shape.frame_count, .bcast_row_bytes = bcast });
+    const preflight = try streamingBudget(&dir, .{ .num_layers = g.dit.num_layers, .hidden_size = g.dit.hidden_size, .rows = rows + h3.MAX_STREAM_PROMPT_TOKENS, .width = 864, .height = 480, .frames = shape.frame_count, .bcast_row_bytes = bcast, .working_bytes = workingBytes(&machine) });
     try std.testing.expectEqual(preflight.reserve_bytes, fast);
     const fractional = billRequest(&dir, &machine, abi.Str.of(
         \\{"dit_streaming":true,"fast":true,"width":864.5,"height":480,"num_frames":56}
@@ -830,6 +837,7 @@ test "billRequest: an audio-only request is billed at the nine-step distilled re
         .width = 864,
         .height = 480,
         .frames = shape.frame_count,
+        .working_bytes = workingBytes(&machine),
     });
     try std.testing.expectEqual(executed.reserve_bytes, audio);
     // And it stays under what an un-snapped 30-step fast request bills.
@@ -902,6 +910,7 @@ test "billRequest: the streamed reserve prices the prompt rows the step accepts"
         .height = 480,
         .frames = shape.frame_count,
         .bcast_row_bytes = bcast,
+        .working_bytes = workingBytes(&machine),
     });
     try std.testing.expectEqual(priced.reserve_bytes, bill);
     // The prompt rows are not free: dropping them under-prices the denoise pass.
@@ -913,6 +922,7 @@ test "billRequest: the streamed reserve prices the prompt rows the step accepts"
         .height = 480,
         .frames = shape.frame_count,
         .bcast_row_bytes = bcast,
+        .working_bytes = workingBytes(&machine),
     });
     try std.testing.expect(without.reserve_bytes < bill);
 }

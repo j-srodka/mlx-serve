@@ -47,6 +47,9 @@ pub const Request = struct {
     te: TeDims = .{},
     /// The reference inputs' own read phase (`RefEncode`): zero when the request carries none.
     refs: RefEncode = .{},
+    /// Bytes the render holds beyond its arrays on every pass — MLX's reclaimable buffer pool plus the
+    /// driver's own allocations (`ram.streamWorkingBytes`). Billed per pass, never scaled by the request.
+    working_bytes: u64 = 0,
 };
 
 pub const Footprint = struct {
@@ -112,13 +115,12 @@ pub const RefEncode = struct {
 };
 
 /// The VAE encoder's widest live level (`vae.zig` `ENC_CH` 128 at `TILE_SIZE` 256): level 0 has no
-/// time-down, so a clip's whole frame count runs through it at the tile's full resolution. f32
-/// activations, `VAE_CONV_LIVE` of them at once (a residual unit's input, its conv1 output and its
-/// conv2 output). The per-tensor figure is geometry; WHICH tensors overlap is the allowance that
-/// one measured GPU render must confirm.
+/// time-down, so a clip's whole frame count runs through it at the tile's full resolution.
 pub const VAE_ENC_CH: u64 = 128;
 pub const VAE_TILE_PX: u64 = 256 * 256;
-pub const VAE_CONV_LIVE: u64 = 3;
+/// Taps one input channel contributes to a 3D conv output: MLX lowers `conv3d` to per-tap 2D convs whose
+/// implicit-GEMM patch matrix holds one (kD, kH, kW) window per output pixel — 3 x 3 x 3 here.
+pub const VAE_CONV_TAPS: u64 = 27;
 /// Frames one VAE encode pass folds (`vae.zig` `CLIP_LENGTH`); a still is one frame of one clip.
 pub const VAE_CLIP_FRAMES: u32 = 17;
 /// A vision tower row's live bytes: its SwiGLU trio (`vision.zig` `VIT_INTER` 4304) and its widening
@@ -134,18 +136,28 @@ pub const VIT_ROW_BYTES: u64 = 2 * (3 * 4304 + 4 * 1152);
 pub const AUDIO_ENCODE_PER_SAMPLE: u64 = 2 * 2 * 64 * 4 * 2;
 
 /// The read phase's transient at its widest moment: the reference's own pixels, its f32 clip copies AND
-/// the conv level that clip walks are all live together, so they ADD — a max would under-price a long
-/// reference, whose f32 copies grow with its own frame count.
+/// the patch matrix of the conv that clip walks are all live together, so they ADD.
+///
+/// The patch matrix is what dominates a long reference video, and it is per CLIP, not per request: one
+/// 17-frame clip's level-0 conv holds `17 x 65536 x 27 x 128` f32 taps, ~15.4 GB against a 0.4 GB
+/// working set of arrays. Measured on a 48 GB Mac (`footprint` plus MLX's own peak): a 22-frame 768-px
+/// encode peaked at 14.5 GB of MLX-active and a 107-frame one at 17.8 GB — the same clip-sized figure,
+/// so this term does NOT scale with the request's frame count.
 pub fn refTransient(r: RefEncode) !u64 {
-    const conv = try std.math.mul(u64, try std.math.mul(u64, r.clip_frames, VAE_TILE_PX), VAE_ENC_CH * 4 * VAE_CONV_LIVE);
-    return std.math.add(u64, try std.math.add(u64, r.pixels_bytes, r.f32_bytes), conv);
+    const taps = try std.math.mul(u64, try std.math.mul(u64, r.clip_frames, VAE_TILE_PX), VAE_ENC_CH * 4 * VAE_CONV_TAPS);
+    return std.math.add(u64, try std.math.add(u64, r.pixels_bytes, r.f32_bytes), taps);
 }
 
 /// The reference read phase: the VAE file the load opens, the transient it drives, and any RefMod file
 /// the preflight maps. A caller whose live reference has no VAE size to give refuses instead
 /// (`config.refEncode`): a reference is never free.
 pub fn refPhaseBytes(r: RefEncode) !u64 {
-    return std.math.add(u64, try std.math.add(u64, r.vae_bytes, try refTransient(r)), r.mod_bytes);
+    // The load maps the whole file, then the encoder copies its own tensors out and the map is released
+    // BEFORE the first tile (`h3.generateOne`); the walk itself is the clip copies plus the patch matrix.
+    // One phase, two moments: the high-water is the larger, never their sum.
+    const load = r.vae_bytes;
+    const walk = try refTransient(r);
+    return std.math.add(u64, @max(load, walk), r.mod_bytes);
 }
 
 /// The vision tower as the text encoder's phase holds it: its weights, plus one block's forward.
@@ -217,16 +229,20 @@ pub fn estimate(f: Footprint, r: Request) !Estimate {
     const te_live = try std.math.add(u64, try std.math.add(u64, f.te_layer_bytes, f.te_embed_bytes), try std.math.add(u64, try teTransientBytes(r.te, text_rows), try visionPhaseBytes(f, r.refs)));
     // Reference READ phases: each opens its VAE, drives it and frees everything before the text encoder
     // loads, so the encode pass is the largest single phase — never a sum of them.
-    const encode_bytes = @max(try std.math.add(u64, te_live, held), @max(try refPhaseBytes(r.refs), try audioPhaseBytes(r.refs)));
+    const encode_arrays = @max(try std.math.add(u64, te_live, held), @max(try refPhaseBytes(r.refs), try audioPhaseBytes(r.refs)));
+    // The working set is resident through every pass: MLX parks freed buffers in its pool up to the cap and
+    // the driver holds its own allocations, neither of which any array in this budget owns.
+    const working = r.working_bytes;
+    const encode_bytes = try std.math.add(u64, encode_arrays, working);
     const encode = @as(f64, @floatFromInt(encode_bytes)) / gb * 1.10;
     // Precompute evaluates and frees ONE block's AdaLN before touching the next.
-    const precompute = (@as(f64, @floatFromInt(try std.math.add(u64, shared, f.max_adaln_bytes))) / gb + 0.30) * 1.10;
+    const precompute = (@as(f64, @floatFromInt(try std.math.add(u64, try std.math.add(u64, shared, f.max_adaln_bytes), working))) / gb + 0.30) * 1.10;
     const broadcast = try std.math.mul(u64, rows, r.bcast_row_bytes);
-    const denoise = (@as(f64, @floatFromInt(try std.math.add(u64, shared, broadcast))) / gb + 0.185 * @as(f64, @floatFromInt(rows)) / 1000.0) * 1.10;
+    const denoise = (@as(f64, @floatFromInt(try std.math.add(u64, try std.math.add(u64, shared, broadcast), working))) / gb + 0.185 * @as(f64, @floatFromInt(rows)) / 1000.0) * 1.10;
     // Both VAEs can coexist at audio decode; the full f32 RGB volume remains live.
     const pixels = try std.math.mul(u64, r.width, r.height);
     const rgb = try std.math.mul(u64, try std.math.mul(u64, pixels, r.frames), 12);
-    const decode_weights = try std.math.add(u64, try std.math.add(u64, try std.math.add(u64, f.video_vae_bytes, f.audio_vae_bytes), rgb), held);
+    const decode_weights = try std.math.add(u64, try std.math.add(u64, try std.math.add(u64, try std.math.add(u64, f.video_vae_bytes, f.audio_vae_bytes), rgb), held), working);
     const decode = (@as(f64, @floatFromInt(decode_weights)) / gb + 1.30 + 2.55 * @as(f64, @floatFromInt(pixels)) / 1e6) * 1.10;
     var peak = encode;
     var pass: []const u8 = "encode";
@@ -444,17 +460,24 @@ test "admission: streaming phases price one AdaLN at precompute and none at deno
 }
 
 test "admission: a reference read phase is priced from the references' own geometry" {
-    // A live image reference at 864x480: the VAE file `loadWeightsSingleFile` maps whole (decoder
-    // included), its own bf16 pixels, one frame's f32 NHWC copy and the widest conv level of the
-    // 256-px tile that copy walks — all live at once.
-    const conv = VAE_TILE_PX * VAE_ENC_CH * 4 * VAE_CONV_LIVE;
+    // A live image reference at 864x480: the walk holds its own bf16 pixels, one frame of f32 NHWC copy
+    // and that frame's patch matrix, which together stay under the whole-file map the load opens.
+    const taps = VAE_TILE_PX * VAE_ENC_CH * 4 * VAE_CONV_TAPS;
     const image: RefEncode = .{ .vae_bytes = 5207808496, .pixels_bytes = 864 * 480 * 3 * 2, .f32_bytes = 864 * 480 * 3 * 4, .clip_frames = 1, .canvas_px = 864 * 480 };
-    try std.testing.expectEqual(5207808496 + 864 * 480 * (3 * 2 + 3 * 4) + conv, try refPhaseBytes(image));
-    // A video's frames ride the same conv level 17 at a time, and its f32 copies grow with the whole
-    // clip: they ADD to the pixels rather than standing in for them.
+    // A still's walk (0.9 GB) is smaller than the map the load opens, so the map is the phase.
+    try std.testing.expectEqual(@as(u64, 5207808496), try refPhaseBytes(image));
+    try std.testing.expectEqual(913434624, 864 * 480 * (3 * 2 + 3 * 4) + taps);
+    // A video's frames ride the same patch matrix one 17-frame clip at a time, and its f32 copies grow
+    // with the whole clip: they ADD to the pixels rather than standing in for them.
     const frames: u64 = 320;
     const video: RefEncode = .{ .vae_bytes = 5207808496, .pixels_bytes = 1024 * 768 * frames * 3 * 2, .f32_bytes = 1024 * 768 * frames * 3 * 4 * 2, .clip_frames = 17, .canvas_px = 1024 * 768 };
-    try std.testing.expectEqual(5207808496 + 1024 * 768 * frames * (3 * 2 + 3 * 4 * 2) + 17 * conv, try refPhaseBytes(video));
+    try std.testing.expectEqual(1024 * 768 * frames * (3 * 2 + 3 * 4 * 2) + 17 * taps, try refPhaseBytes(video));
+    // A 17-frame clip's patch matrix (~15.4 GB) is the figure a long reference costs; the whole-file map
+    // it replaces is a fifth of it, so a video read phase is priced by the walk.
+    try std.testing.expect(17 * taps > 15_000_000_000);
+    // A stored latent skips the encoder entirely, so its phase is the walk of nothing.
+    const latent_only: RefEncode = .{ .pixels_bytes = 1024, .f32_bytes = 2048 };
+    try std.testing.expectEqual(@as(u64, 3072), try refPhaseBytes(latent_only));
     // A ref-mod latent is already on disk: no VAE, no phase.
     try std.testing.expectEqual(@as(u64, 0), try refPhaseBytes(.{}));
     // The vision tower's weights and one block's forward ride the TEXT ENCODER's phase.
@@ -491,7 +514,7 @@ test "admission: the estimate carries a reference read phase without moving a pl
     live.refs = .{ .vae_bytes = f.video_vae_bytes, .pixels_bytes = 1024 * 768 * 3 * 2 * 17, .f32_bytes = 1024 * 768 * 3 * 4 * 2 * 17, .clip_frames = 17, .canvas_px = 1024 * 768, .vision_rows = 30 * 54 };
     const with_refs = try estimate(f, live);
     try std.testing.expect(with_refs.encode_gib > plain.encode_gib);
-    // The reference read phase alone (before the 1.10 margin) is the VAE file plus its transient.
+    // The reference read phase alone (before the 1.10 margin) is the larger of the load's map and the walk.
     const phase = @as(f64, @floatFromInt(try refPhaseBytes(live.refs))) / @as(f64, @floatFromInt(gib));
     try std.testing.expectApproxEqAbs(phase * 1.10, with_refs.encode_gib, 1e-9);
     // And the reference pixel buffers are held through every later pass, so they are billed there too.
