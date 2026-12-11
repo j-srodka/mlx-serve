@@ -520,11 +520,11 @@ pub fn refEncode(
         // Every reference's own pixels stay resident: the DiT canvas and the tower canvas, both bf16.
         out.pixels_bytes +|= px * frames * 3 * 2 + fit_px * fit_frames * 3 * 2;
         // The tower reads one block per 2 sampled frames and merges 2x2 patches, so each block contributes
-        // `patches / 4` tokens plus its timestamp; a still is one block of its padded pair. Every block's
-        // tokens ride the presentation, so the count follows the CLIP's length, not one grid.
+        // `patches / 4` tokens, its delimiters and its own timestamp label; a still is one block of its
+        // padded pair. Every block's tokens ride the presentation, so the count follows the CLIP's length.
         const patches = @as(u64, fit.h / vision.PATCH) * (fit.w / vision.PATCH);
         const blocks: u64 = if (video) (@as(u64, fit_frames) + 1) / 2 else 1;
-        out.presentation_rows +|= blocks * (patches / (vision.MERGE * vision.MERGE) + 2) + REF_LABEL_ROWS;
+        out.presentation_rows +|= blocks * (patches / (vision.MERGE * vision.MERGE) + VISION_BLOCK_ROWS) + REF_LABEL_ROWS;
         out.vision_rows = @max(out.vision_rows, patches);
         const cand: stream_budget.RefEncode = .{
             .vae_bytes = video_vae_bytes,
@@ -544,6 +544,10 @@ pub fn refEncode(
     }
     return out;
 }
+
+/// Tokens one vision block adds around its merged patches: the vision delimiters plus the timestamp label
+/// that announces the block (`addLabel` before every block of a sampled clip). An allowance, not arithmetic.
+pub const VISION_BLOCK_ROWS: u64 = 10;
 
 /// Tokens a reference's own labels and delimiters add to the presentation, on top of its vision tokens:
 /// the text encoder's real sequence, and so its mask and its DiT text segment, are that much longer than
@@ -1284,7 +1288,7 @@ test "billRequest: reference rows and read phase come from the payloads' own geo
     defer vid_parsed.deinit();
     const vid_bill = try refBill(ar, &dir, vid_parsed.value.object, 64, 64, 56);
     // alignRefFrameCount(56) = 56, sampled = 5, blocks = 3; a 1x1 payload fits a 32x32 canvas of 16 patches.
-    try std.testing.expectEqual(3 * (16 / (vision.MERGE * vision.MERGE) + 2) + REF_LABEL_ROWS, vid_bill.encode.presentation_rows);
+    try std.testing.expectEqual(3 * (16 / (vision.MERGE * vision.MERGE) + VISION_BLOCK_ROWS) + REF_LABEL_ROWS, vid_bill.encode.presentation_rows);
 
     // An unreadable payload and a payload that claims an impossible size are both unpriceable: the bill
     // must never guess low. A body with no references bills nothing at all.
