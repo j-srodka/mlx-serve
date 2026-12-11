@@ -368,8 +368,9 @@ fn refWavFrames32k(text: []const u8) ?u32 {
             rate = std.mem.readInt(u32, head[body + 4 ..][0..4], .little);
             bits = std.mem.readInt(u16, head[body + 14 ..][0..2], .little);
         } else if (std.mem.eql(u8, id, "data")) {
-            data_at = body;
-            break;
+            // Recorded, not returned from: `wav.decode` keeps scanning, so a `fmt ` AFTER the audio data
+            // still overrides the length this bill derived from the first one.
+            data_at = data_at orelse body;
         }
         if (size == 0) break;
         pos = body + size + (size & 1);
@@ -515,11 +516,16 @@ pub fn refEncode(
         // block, a video one block per `qwenFrameStride` frames.
         const fit = vision.fitCanvas(r.canvas.h, r.canvas.w);
         const fit_px = @as(u64, fit.h) * @as(u64, fit.w);
-        const fit_frames = if (video) frames / h3.qwenFrameStride() else 1;
+        const fit_frames = if (video) h3.qwenSampledFrames(@intCast(frames)) else 1;
         // Every reference's own pixels stay resident: the DiT canvas and the tower canvas, both bf16.
         out.pixels_bytes +|= px * frames * 3 * 2 + fit_px * fit_frames * 3 * 2;
-        out.presentation_rows +|= @as(u64, fit.h / vision.PATCH) * (fit.w / vision.PATCH) + REF_LABEL_ROWS;
-        out.vision_rows = @max(out.vision_rows, @as(u64, fit.h / vision.PATCH) * (fit.w / vision.PATCH));
+        // The tower reads one block per 2 sampled frames and merges 2x2 patches, so each block contributes
+        // `patches / 4` tokens plus its timestamp; a still is one block of its padded pair. Every block's
+        // tokens ride the presentation, so the count follows the CLIP's length, not one grid.
+        const patches = @as(u64, fit.h / vision.PATCH) * (fit.w / vision.PATCH);
+        const blocks: u64 = if (video) (@as(u64, fit_frames) + 1) / 2 else 1;
+        out.presentation_rows +|= blocks * (patches / (vision.MERGE * vision.MERGE) + 2) + REF_LABEL_ROWS;
+        out.vision_rows = @max(out.vision_rows, patches);
         const cand: stream_budget.RefEncode = .{
             .vae_bytes = video_vae_bytes,
             .pixels_bytes = px * frames * 3 * 2,
@@ -1099,6 +1105,50 @@ test "h3 two-time packs: the schedule and gate come from config.json, and a grid
     }) |bad| try std.testing.expectError(error.BadPackConfig, geometry(a, bad));
 }
 
+test "refBill: a WAV whose header repeats its fmt block is not priced" {
+    // `wav.decode` scans the whole RIFF and keeps the LAST format it meets, so a `fmt ` that follows the
+    // audio data overrides the length a first-chunk read derived: the bill must not call that a ceiling.
+    const a = std.testing.allocator;
+    var riff = std.ArrayList(u8).empty;
+    defer riff.deinit(a);
+    const fmt = struct {
+        fn add(list: *std.ArrayList(u8), al: std.mem.Allocator, channels: u16, rate: u32) !void {
+            try list.appendSlice(al, "fmt ");
+            try list.appendSlice(al, &[_]u8{ 16, 0, 0, 0, 1, 0 });
+            try list.appendSlice(al, &[_]u8{ @truncate(channels), @truncate(channels >> 8) });
+            try list.appendSlice(al, &[_]u8{ @truncate(rate), @truncate(rate >> 8), @truncate(rate >> 16), @truncate(rate >> 24) });
+            try list.appendSlice(al, &[_]u8{ 0, 0, 0, 0, 4, 0, 16, 0 });
+        }
+    };
+    try riff.appendSlice(a, "RIFF");
+    try riff.appendSlice(a, &[_]u8{ 0, 0, 0, 0 });
+    try riff.appendSlice(a, "WAVE");
+    try fmt.add(&riff, a, 2, 48000);
+    try riff.appendSlice(a, "data");
+    try riff.appendSlice(a, &[_]u8{ 0, 4, 0, 0 });
+    try riff.appendNTimes(a, 0, 1024);
+    try fmt.add(&riff, a, 1, 8000);
+    const b64 = try a.alloc(u8, std.base64.standard.Encoder.calcSize(riff.items.len));
+    defer a.free(b64);
+    _ = std.base64.standard.Encoder.encode(b64, riff.items);
+    try std.testing.expect(refWavFrames32k(b64) == null);
+    // One `fmt ` block alone is priced, and its frame count follows the decoder's own floor.
+    var plain = std.ArrayList(u8).empty;
+    defer plain.deinit(a);
+    try plain.appendSlice(a, "RIFF");
+    try plain.appendSlice(a, &[_]u8{ 0, 0, 0, 0 });
+    try plain.appendSlice(a, "WAVE");
+    try fmt.add(&plain, a, 2, 48000);
+    try plain.appendSlice(a, "data");
+    try plain.appendSlice(a, &[_]u8{ 0, 0, 0, 0 });
+    try plain.appendNTimes(a, 0, 48000);
+    const plain_b64 = try a.alloc(u8, std.base64.standard.Encoder.calcSize(plain.items.len));
+    defer a.free(plain_b64);
+    _ = std.base64.standard.Encoder.encode(plain_b64, plain.items);
+    // 48000 bytes of stereo PCM16 at 48 kHz is 12000 frames, i.e. 8000 frames at 32 kHz.
+    try std.testing.expectEqual(@as(u32, 8000), refWavFrames32k(plain_b64).?);
+}
+
 test "billRequest: reference rows and read phase come from the payloads' own geometry" {
     // The bill reads each payload's header the way the live path reads its pixels: an image's canvas
     // follows `ref_image_size`, a video's its own /32 canvas and its aligned frame count, an audio's
@@ -1218,6 +1268,23 @@ test "billRequest: reference rows and read phase come from the payloads' own geo
     // ...and the file it maps is priced: a RefMod's tensors are bounded by its own bytes, which a latent
     // grid too small to give one DiT row says nothing about.
     try std.testing.expectEqual(@as(u64, @intCast(refmod.items.len)), try stream_budget.refPhaseBytes(mod_bill.encode));
+
+    // A reference VIDEO's presentation is one vision block per TWO sampled frames, so its token count
+    // follows the clip's length rather than a single grid: a 5-frame clip is one block of a 1x1 payload's
+    // 16 patches (4 merged tokens), a 56-frame clip is five sampled frames, i.e. three blocks.
+    var vid = std.ArrayList(u8).empty;
+    defer vid.deinit(ar);
+    try vid.appendSlice(ar, "{\"ref_videos\":[{\"frames\":[");
+    for (0..60) |i| {
+        if (i != 0) try vid.append(ar, ',');
+        try vid.appendSlice(ar, try std.fmt.allocPrint(ar, "\"{s}\"", .{png}));
+    }
+    try vid.appendSlice(ar, "]}]}");
+    const vid_parsed = try std.json.parseFromSlice(std.json.Value, ar, vid.items, .{});
+    defer vid_parsed.deinit();
+    const vid_bill = try refBill(ar, &dir, vid_parsed.value.object, 64, 64, 56);
+    // alignRefFrameCount(56) = 56, sampled = 5, blocks = 3; a 1x1 payload fits a 32x32 canvas of 16 patches.
+    try std.testing.expectEqual(3 * (16 / (vision.MERGE * vision.MERGE) + 2) + REF_LABEL_ROWS, vid_bill.encode.presentation_rows);
 
     // An unreadable payload and a payload that claims an impossible size are both unpriceable: the bill
     // must never guess low. A body with no references bills nothing at all.

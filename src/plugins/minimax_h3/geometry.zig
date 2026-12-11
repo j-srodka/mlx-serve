@@ -414,6 +414,12 @@ pub fn qwenFrameStride() u32 {
     return FPS / 2;
 }
 
+/// Frames the vision tower actually reads: the ladder's frames cut to the 2 fps stride, rounded up.
+pub fn qwenSampledFrames(aligned_frames: u32) u32 {
+    const stride = qwenFrameStride();
+    return (aligned_frames + stride - 1) / stride;
+}
+
 pub fn refFrameRows(b: RefBlock) u32 {
     return (b.latent_h / PATCH_H) * (b.latent_w / PATCH_W);
 }
