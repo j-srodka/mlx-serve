@@ -107,6 +107,15 @@ git clone --recurse-submodules https://github.com/ddalcu/mlx-serve && cd mlx-ser
 
 The script fetches the pinned Zig, builds MLX and llama.cpp, and signs the app ad hoc. There's no Python anywhere in the build. Server-only builds are in [docs/building.md](docs/building.md).
 
+### Reapplying this branch onto upstream
+
+`local/ornith-h3` carries the H3 work; upstream moves under it every week. `scripts/h3-reapply-upstream.sh`
+replays it in a throwaway worktree: it fetches `origin/main`, branches `local/ornith-h3-on-<upstream-sha>` from
+it, and lands the whole delta as ONE 3-way merge (a per-commit rebase conflicts per commit on files upstream
+moved). It stops on a conflict with the files listed and leaves the worktree, then `--continue` commits and
+`--verify` runs the closure check, `zig build check`, lint and the H3 unit tests. It never pushes, never rewrites
+`local/ornith-h3`, and never writes the checkout you run it from.
+
 ## Community
 
 Questions, ideas and things you made: the [community chat on X](https://x.com/i/chat/group_join/g2108335256541741397/K38XS6aGRh) and [GitHub issues](https://github.com/ddalcu/mlx-serve/issues). Builds and deep dives go out on [YouTube](https://www.youtube.com/@DavidDalcu) and [X](https://x.com/ddalcu).
