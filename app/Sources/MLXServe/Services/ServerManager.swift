@@ -175,6 +175,16 @@ class ServerManager: ObservableObject {
         running && launchedModelPath.isEmpty && !chatResident && !selectedModelPath.isEmpty
     }
 
+    /// Ids of models the server currently serves AND that answer chat turns:
+    /// loaded + carrying a raw "chat" capability. Media (video/image/audio)
+    /// and embeddings slots are excluded even when loaded, and unloaded
+    /// registry stubs are excluded — callers use this to pick a default
+    /// chat target instead of 503-hunting across the mixed media registry.
+    /// Pure + static so the registry layout stays unit-pinned.
+    nonisolated static func residentChatModelIds(from models: [ModelInfo]) -> [String] {
+        models.filter { $0.loaded && $0.capabilities.contains("chat") }.map(\.name)
+    }
+
     /// The local model a chat surface may load or start with: none while chat goes to a provider
     /// or LAN peer (`lanChatModelId` carries both), whatever local model is remembered underneath.
     func localChatLoadPath(selectedPath: String) -> String? {

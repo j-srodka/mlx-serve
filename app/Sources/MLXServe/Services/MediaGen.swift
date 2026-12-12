@@ -1028,17 +1028,29 @@ struct VideoModelPreset: Identifiable, Hashable {
     /// Frame counts offerable at this canvas: the `8N+1` ladder trimmed to what
     /// one response can carry. Always returns at least the first rung, so the
     /// picker can never render blank.
-    func frameOptions(width: Int, height: Int, chainWindows: Int = 1) -> [Int] {
+    func frameOptions(width: Int, height: Int, chainWindows: Int = 1,
+                      latentPrefixFrames: Int = 0) -> [Int] {
         let fits = frameOptions.filter {
-            framePayloadFits(width: width, height: height, numFrames: $0, chainWindows: chainWindows)
+            framePayloadFits(width: width, height: height, numFrames: $0,
+                             chainWindows: chainWindows, latentPrefixFrames: latentPrefixFrames)
         }
         return fits.isEmpty ? Array(frameOptions.prefix(1)) : fits
     }
 
+    /// Source-frame overlap for FL2VA latent-tail chaining (22 px = 7 video-latent rows).
+    static let chainLatentPrefixOverlapFrames = 22
+
     /// Frames one request DELIVERS: chained windows join end to end and ride
-    /// back in a single response (#283).
-    static func deliveredFrames(perWindow: Int, chainWindows: Int) -> Int {
+    /// back in a single response (#283). With `latentPrefixFrames` > 0 each seam
+    /// drops that many delivered frames (latent pin) instead of one.
+    static func deliveredFrames(perWindow: Int, chainWindows: Int,
+                                latentPrefixFrames: Int = 0) -> Int {
         let w = max(1, chainWindows)
+        let overlap = latentPrefixFrames > 0 ? latentPrefixFrames : 1
+        guard w > 1 else { return perWindow }
+        if latentPrefixFrames > 0 {
+            return perWindow * w - (w - 1) * overlap
+        }
         return perWindow * w - (w - 1)
     }
 
@@ -1046,9 +1058,11 @@ struct VideoModelPreset: Identifiable, Hashable {
     /// the length ladder AND by the Generate gate: the ladder alone is a gate
     /// that can be walked around, because raising the window count after
     /// choosing a length shortens the ladder under a value already set.
-    func framePayloadFits(width: Int, height: Int, numFrames: Int, chainWindows: Int) -> Bool {
+    func framePayloadFits(width: Int, height: Int, numFrames: Int, chainWindows: Int,
+                          latentPrefixFrames: Int = 0) -> Bool {
         let perFrame = max(1, width * height * 3)
-        return Self.deliveredFrames(perWindow: numFrames, chainWindows: chainWindows)
+        return Self.deliveredFrames(perWindow: numFrames, chainWindows: chainWindows,
+                                    latentPrefixFrames: latentPrefixFrames)
             <= Self.maxFramePayloadBytes / perFrame
     }
 
@@ -2848,6 +2862,10 @@ struct VideoGenRequest {
     /// Chained windows (H3 fl2va): number of `numFrames`-frame windows joined
     /// by keyframe conditioning. 1 = a single ordinary window.
     var chainWindows: Int = 1
+    /// Latent-tail chain (H3 fl2va): pin the previous window's latent tail into
+    /// the next sample instead of re-encoding the last pixel. Sent as
+    /// `latent_prefix_frames` only with `chainWindows` > 1.
+    var latentPrefixChain: Bool = false
     /// Steps for LTX's two-stage refine pass (`stage2_steps`). 0 = Auto, which
     /// is the server's own "all 3" — sent only when the user picks a number,
     /// so the absent field keeps meaning the default everywhere.

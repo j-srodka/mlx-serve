@@ -164,6 +164,20 @@ https://github.com/inclusionAI/Ming-Image
 Copyright (c) 2026 inclusionAI
 Licensed under the MIT License (diffusion/transformer.py and qwen2_5_vit.py, Copyright 2025 The
 Qwen Team and The HuggingFace Inc. team: the Apache License, Version 2.0).
+helmstudio (h3c)
+https://github.com/janishar/helmstudio
+Copyright helmstudio contributors
+Licensed under the Apache License, Version 2.0.
+
+src/plugins/minimax_h3/token_reduction.zig ports the opt-in horizontal token-pairing
+schedule from helmstudio's `src/h3_dit.c` (enter after block 3, restore before block
+40 or 30).
+
+--------------------------------------------------------------------------------
+laya-mlx
+https://github.com/mizorewww/laya-mlx
+Copyright laya-mlx contributors
+Licensed under the Apache License, Version 2.0.
 
 src/plugins/ming_image/ ports the Ming-Image inference pipeline to MLX: the image-generation
 conditioning of modeling_bailingmm2.py (with the Bailing-MoE-v2 decoder and its video-RoPE
@@ -313,6 +327,18 @@ with NAF's license beside them.
 ================================================================================
 MIT License
 ================================================================================
+
+--------------------------------------------------------------------------------
+ComfyUI MiniMax H3 Latent Upscaler
+https://github.com/LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler
+Copyright (c) 2026 LBH-123-AI
+Licensed under the MIT License (the permission and warranty terms in LICENSE).
+
+The 2D LatentResizer2D forward in src/plugins/minimax_h3/upscaler.zig (Fourier
+scale/tier embedding without π, ResBlockEmb, TemporalConv, bilinear mid
+upsample, per-channel latent mean/std) is a port of
+nodes/minimax_h3_latent_upscaler_2d.py. Weights remain Apache-2.0 at
+https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler.
 
 --------------------------------------------------------------------------------
 Svelte 5.57.2

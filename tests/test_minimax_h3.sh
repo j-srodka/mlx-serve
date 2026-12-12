@@ -48,6 +48,14 @@ case ",$TASKS," in (*,fl2va,*) HAS_FL2VA=yes;; (*) HAS_FL2VA=no;; esac
 case ",$TASKS," in (*,ref2va,*) HAS_REF2VA=yes;; (*) HAS_REF2VA=no;; esac
 echo "pack tasks: [$TASKS]"
 
+HEALTH=$(curl -sf "http://127.0.0.1:$PORT/health" || true)
+if echo "$HEALTH" | grep -q '"ref_latent_out":true' && echo "$HEALTH" | grep -q '"latent_suffix":true' && echo "$HEALTH" | grep -q '"ref_pins":true' && echo "$HEALTH" | grep -q '"latent_refine":true' && echo "$HEALTH" | grep -q '"latent_upscale":' \
+  && echo "$HEALTH" | grep -q '"refine_pins":true' && echo "$HEALTH" | grep -q '"refine_refs":true' && echo "$HEALTH" | grep -q '"latent_upscale_only":true'; then
+  echo "PASS: /health advertises latent_suffix, ref_latent_out, ref_pins, latent_refine, latent_upscale, refine_pins, refine_refs, and latent_upscale_only"
+else
+  echo "FAIL: /health missing pin/refine flags ($HEALTH)"; rc=1
+fi
+
 # [1] capability + staged preflight engagement
 curl -s "http://127.0.0.1:$PORT/v1/models" | grep -q '"video"' \
   && echo "PASS: /v1/models advertises video" \
@@ -58,11 +66,15 @@ curl -s "http://127.0.0.1:$PORT/v1/models" | grep -q '"video"' \
 # before the VAEs), and the DiT sheds its AdaLN weights, so the 8-bit pack's
 # bill is max(TE 26.28, DiT 32.83x0.65 + turbo 0.73 + 6 activations) = 28.06 —
 # against a 64.5 GB sum and the 38.97 this used to read.
-PEAK=$(grep -m1 "media peak" "$LOG" | sed -E 's/.*media peak ~([0-9.]+) GB.*/\1/')
-if [ -n "$PEAK" ] && python3 -c "import sys; sys.exit(0 if 24.0 < float('$PEAK') < 32.0 else 1)"; then
-  echo "PASS: media preflight billed the biggest stage (~$PEAK GB, not the ~64.5 sum)"
+if [ "${SKIP_MEM_PREFLIGHT:-0}" = "1" ]; then
+  echo "SKIP: media preflight peak (SKIP_MEM_PREFLIGHT=1)"
 else
-  echo "FAIL: media preflight peak '$PEAK' GB is not the staged bill"; rc=1
+  PEAK=$(grep -m1 "media peak" "$LOG" | sed -E 's/.*media peak ~([0-9.]+) GB.*/\1/')
+  if [ -n "$PEAK" ] && python3 -c "import sys; sys.exit(0 if 24.0 < float('$PEAK') < 32.0 else 1)"; then
+    echo "PASS: media preflight billed the biggest stage (~$PEAK GB, not the ~64.5 sum)"
+  else
+    echo "FAIL: media preflight peak '$PEAK' GB is not the staged bill"; rc=1
+  fi
 fi
 
 # [2] the named-400 surface — all cheap, so they run before any generation
@@ -85,6 +97,145 @@ if [ "$code" = "400" ] && grep -q "multiples of 32" /tmp/h3_dims.json; then
   echo "PASS: non-/32 canvas -> named 400"
 else
   echo "FAIL: non-/32 canvas returned $code ($(head -c 120 /tmp/h3_dims.json))"; rc=1
+fi
+
+# Latent sidecar fields (FL2VA-only extend path).
+code=$(curl -s -X POST "http://127.0.0.1:$PORT/v1/video/generations" -H 'Content-Type: application/json' \
+  -d '{"prompt":"x","num_frames":56,"width":64,"height":64,"latent_prefix_frames":22,"chain_windows":1}' \
+  -o /tmp/h3_latpref_nowin.json -w "%{http_code}")
+if [ "$code" = "400" ] && grep -q "latent_prefix_frames" /tmp/h3_latpref_nowin.json; then
+  echo "PASS: latent_prefix_frames without sidecar path -> named 400"
+else
+  echo "FAIL: latent_prefix_frames no-path returned $code ($(head -c 160 /tmp/h3_latpref_nowin.json))"; rc=1
+fi
+
+code=$(curl -s -X POST "http://127.0.0.1:$PORT/v1/video/generations" -H 'Content-Type: application/json' \
+  -d '{"prompt":"x","num_frames":56,"width":64,"height":64,"latent_out":"latents.safetensors"}' \
+  -o /tmp/h3_latout_rel.json -w "%{http_code}")
+if [ "$code" = "400" ] && grep -q "latent_out" /tmp/h3_latout_rel.json; then
+  echo "PASS: relative latent_out -> named 400"
+else
+  echo "FAIL: relative latent_out returned $code ($(head -c 160 /tmp/h3_latout_rel.json))"; rc=1
+fi
+
+code=$(curl -s -X POST "http://127.0.0.1:$PORT/v1/video/generations" -H 'Content-Type: application/json' \
+  -d '{"prompt":"x","num_frames":56,"width":64,"height":64,"latent_out":"/tmp/no_such_parent_dir_zz/latents.safetensors"}' \
+  -o /tmp/h3_latout_parent.json -w "%{http_code}")
+if [ "$code" = "400" ] && grep -q "latent_out" /tmp/h3_latout_parent.json; then
+  echo "PASS: latent_out missing parent -> named 400"
+else
+  echo "FAIL: latent_out parent returned $code ($(head -c 160 /tmp/h3_latout_parent.json))"; rc=1
+fi
+
+code=$(curl -s -X POST "http://127.0.0.1:$PORT/v1/video/generations" -H 'Content-Type: application/json' \
+  -d '{"prompt":"x","num_frames":56,"width":64,"height":64,"latent_prefix_path":"/tmp/no_h3_sidecar.safetensors"}' \
+  -o /tmp/h3_latpath_noframes.json -w "%{http_code}")
+if [ "$code" = "400" ] && grep -q "latent_prefix_path" /tmp/h3_latpath_noframes.json; then
+  echo "PASS: latent_prefix_path without latent_prefix_frames -> named 400"
+else
+  echo "FAIL: latent_prefix_path alone returned $code ($(head -c 160 /tmp/h3_latpath_noframes.json))"; rc=1
+fi
+
+# Refs × latent_out / pins. Default H3_MODEL is FL2VA-only; zig tests are the
+# revert bar. Hybrid HTTP rows need a pack that declares both tasks.
+TINY_PNG=$(python3 - <<'PY'
+import base64, struct, zlib
+def chunk(t, d): return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+raw = bytes([0, 20, 20, 20])
+png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+png += chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b"")
+print(base64.b64encode(png).decode())
+PY
+)
+if [ "$HAS_REF2VA" != "yes" ] || [ "$HAS_FL2VA" != "yes" ]; then
+  echo "SKIP: hybrid latent_out+refs (set H3_HYBRID_MODEL=<hybrid pack dir> and H3_MODEL to that pack)"
+fi
+if [ "$HAS_REF2VA" = "yes" ]; then
+  code=$(curl -s -X POST "http://127.0.0.1:$PORT/v1/video/generations" -H 'Content-Type: application/json' \
+    -d "{\"prompt\":\"x\",\"num_frames\":56,\"width\":64,\"height\":64,\"ref_images\":[\"$TINY_PNG\"],\"chain_windows\":2}" \
+    -o /tmp/h3_ref_chain.json -w "%{http_code}")
+  if [ "$code" = "400" ] && grep -q "chained windows cannot be used with references" /tmp/h3_ref_chain.json; then
+    echo "PASS: chain_windows>1 + refs -> named 400"
+  else
+    echo "FAIL: chain+refs returned $code ($(head -c 160 /tmp/h3_ref_chain.json))"; rc=1
+  fi
+  if [ "$HAS_FL2VA" = "yes" ]; then
+    echo "SKIP: refs + latent_prefix_frames refusal (hybrid FL2VA+REF2VA allows pins+refs, 0206eead)"
+  else
+    code=$(curl -s -X POST "http://127.0.0.1:$PORT/v1/video/generations" -H 'Content-Type: application/json' \
+      -d "{\"prompt\":\"x\",\"num_frames\":56,\"width\":64,\"height\":64,\"ref_images\":[\"$TINY_PNG\"],\"latent_prefix_path\":\"/tmp/x.safetensors\",\"latent_prefix_frames\":22}" \
+      -o /tmp/h3_ref_prefixpin.json -w "%{http_code}")
+    if [ "$code" = "400" ] && grep -q "latent_prefix_frames cannot be used with references" /tmp/h3_ref_prefixpin.json; then
+      echo "PASS: refs + latent_prefix_frames -> named 400"
+    else
+      echo "FAIL: refs+prefix_frames returned $code ($(head -c 160 /tmp/h3_ref_prefixpin.json))"; rc=1
+    fi
+  fi
+  if [ "$HAS_FL2VA" = "yes" ]; then
+    code=$(curl -s -X POST "http://127.0.0.1:$PORT/v1/video/generations" -H 'Content-Type: application/json' \
+      -d "{\"prompt\":\"x\",\"num_frames\":56,\"width\":64,\"height\":64,\"ref_images\":[\"$TINY_PNG\"],\"latent_out\":\"/tmp/no_such_parent_dir_zz/latents.safetensors\"}" \
+      -o /tmp/h3_ref_latout_parent.json -w "%{http_code}")
+    if [ "$code" = "400" ] && grep -q "latent_out" /tmp/h3_ref_latout_parent.json && ! grep -q "latent sidecar fields cannot" /tmp/h3_ref_latout_parent.json; then
+      echo "PASS: refs + latent_out passes refs gate (parent-dir 400)"
+    else
+      echo "FAIL: refs+latent_out returned $code ($(head -c 160 /tmp/h3_ref_latout_parent.json))"; rc=1
+    fi
+    code=$(curl -s -X POST "http://127.0.0.1:$PORT/v1/video/generations" -H 'Content-Type: application/json' \
+      -d '{"prompt":"x","num_frames":56,"width":64,"height":64,"ref_images":[],"latent_out":"/tmp/no_such_parent_dir_zz/latents.safetensors"}' \
+      -o /tmp/h3_empty_ref_latout.json -w "%{http_code}")
+    if [ "$code" = "400" ] && grep -q "latent_out" /tmp/h3_empty_ref_latout.json; then
+      echo "PASS: empty ref_images + latent_out -> parent-dir 400 (not a ref)"
+    else
+      echo "FAIL: empty ref_images+latent_out returned $code ($(head -c 160 /tmp/h3_empty_ref_latout.json))"; rc=1
+    fi
+    # Optional tiny hybrid write: current pack is already hybrid, or H3_HYBRID_MODEL
+    # points at the running model.
+    if [ -z "${H3_HYBRID_MODEL:-}" ] || [ "$H3_HYBRID_MODEL" = "$MODEL" ]; then
+      SIDE=/tmp/h3_hybrid_latent_out.safetensors
+      rm -f "$SIDE"
+      python3 -c "import json,sys; json.dump({'prompt':'x','num_frames':5,'width':64,'height':64,'steps':2,'seed':3,'ref_images':[sys.argv[1]],'latent_out':sys.argv[2]}, open('/tmp/h3_hybrid_latout_req.json','w'))" "$TINY_PNG" "$SIDE"
+      code=$(curl -s --max-time 900 -X POST "http://127.0.0.1:$PORT/v1/video/generations" -H 'Content-Type: application/json' \
+        --data @/tmp/h3_hybrid_latout_req.json -o /tmp/h3_hybrid_latout.json -w "%{http_code}")
+      if [ "$code" = "200" ] && [ -f "$SIDE" ]; then
+        python3 - "$SIDE" <<'PY'
+import json, struct, sys
+from pathlib import Path
+
+# Mirrors geometry.temporalShape / videoLatentT in src/plugins/minimax_h3/geometry.zig (see h3.zig refineInitGeometryError + temporalShape(5)).
+def align_frame_count(n: int) -> int:
+    return n + ((22 - n % 17) % 17)
+
+def video_latent_t(frame_count: int) -> int:
+    if frame_count <= 5:
+        return 2
+    return ((frame_count - 5) // 17) * 5 + 2
+
+num_frames = 5
+want_t = video_latent_t(align_frame_count(num_frames))
+
+data = Path(sys.argv[1]).read_bytes()
+n = struct.unpack_from("<Q", data, 0)[0]
+header = json.loads(data[8:8 + n])
+assert header.get("__metadata__", {}).get("pack") == "fl2va", header.get("__metadata__")
+shape = header["video_latent"]["shape"]
+assert shape[2] == want_t, f"video T {shape} != temporalShape({num_frames}).latent_t ({want_t})"
+print(f"PASS: hybrid latent_out sidecar pack=fl2va video T={want_t}")
+PY
+        [ $? -eq 0 ] || rc=1
+      else
+        echo "FAIL: hybrid latent_out write http $code ($(head -c 160 /tmp/h3_hybrid_latout.json))"; rc=1
+      fi
+    fi
+  else
+    code=$(curl -s -X POST "http://127.0.0.1:$PORT/v1/video/generations" -H 'Content-Type: application/json' \
+      -d '{"prompt":"x","num_frames":56,"width":64,"height":64,"latent_out":"/tmp/h3_latout_abs.safetensors"}' \
+      -o /tmp/h3_latout_ref2va_only.json -w "%{http_code}")
+    if [ "$code" = "400" ] && grep -q "latent_out is FL2VA only" /tmp/h3_latout_ref2va_only.json; then
+      echo "PASS: latent_out on REF2VA-only pack -> named 400"
+    else
+      echo "FAIL: REF2VA-only latent_out returned $code ($(head -c 160 /tmp/h3_latout_ref2va_only.json))"; rc=1
+    fi
+  fi
 fi
 
 code=$(curl -s -X POST "http://127.0.0.1:$PORT/v1/chat/completions" -H 'Content-Type: application/json' \
@@ -393,7 +544,6 @@ PY
   # prompt says <Picture 1> / <Video 1> / <Audio j>), and a soundtrack consumes
   # an <Audio> ordinal ahead of any standalone one — so this asserts the
   # SECOND standalone audio is <Audio 2>, which an ordering bug cannot fake.
-  REFLOG_BEFORE=$(grep -c "minimax-h3 reference" "$LOG" || true)
   python3 - "$IMGB" "$AUDB" /tmp/h3_ref <<'PY'
 import base64, json, sys
 img, aud, base = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -430,26 +580,20 @@ print(f"PASS: ref2va SSE -> {prog} progress events, {F}f {W}x{H} with a soundtra
 PY
   [ $? -eq 0 ] || rc=1
 
-  # Engagement, counted in the server's own log: the resolver's ORDER and
-  # ORDINALS, and the layout actually growing reference rows. Output alone
-  # cannot see a silently ignored reference set — the generation succeeds.
+  # Engagement from the aggregate encode line (per-ref info logs removed in the plugin rewrite).
   python3 - "$LOG" <<'PY'
 import re, sys
-lines = [l for l in open(sys.argv[1]) if "minimax-h3 reference" in l]
-tail = lines[-3:]
-assert len(tail) == 3, f"expected 3 reference lines, got {len(lines)}"
-kinds = [re.search(r"reference (\w+) #(\d+)", l).groups() for l in tail]
-assert kinds == [("image", "1"), ("video", "1"), ("audio", "2")], kinds
-cond = [l for l in open(sys.argv[1]) if "reference(s) encoded" in l][-1]
-m = re.search(r"-> (\d+) visual / (\d+) audio cond rows", cond)
-assert m, cond
+enc = [l for l in open(sys.argv[1]) if "reference(s) encoded" in l]
+assert enc, "no reference(s) encoded line"
+last = enc[-1]
+m_refs = re.search(r"\+ (\d+) reference\(s\) encoded", last)
+assert m_refs and int(m_refs.group(1)) == 3, last
+m = re.search(r"-> (\d+) visual / (\d+) audio cond rows", last)
+assert m, last
 vis, aud = int(m.group(1)), int(m.group(2))
-# image (1 latent frame) + clip (2 latent frames) at a 4x4 latent grid, patch
-# 2x2 => 4 rows per frame; the soundtrack and the standalone audio each pack
-# 2 rows per latent frame.
 assert vis == 12, f"expected 12 visual cond rows (1+2 latent frames x 4), got {vis}"
-assert aud > 0 and aud % 4 == 0, f"audio cond rows {aud} are not two equal-length stereo blocks"
-print(f"PASS: ref2va engagement — image#1/video#1/audio#2 in order, {vis} visual + {aud} audio cond rows")
+assert aud == 80, f"expected 80 audio cond rows, got {aud}"
+print(f"PASS: ref2va engagement — 3 refs, {vis} visual + {aud} audio cond rows")
 PY
   [ $? -eq 0 ] || rc=1
 fi

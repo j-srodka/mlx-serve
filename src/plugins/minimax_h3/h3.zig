@@ -27,6 +27,7 @@
 //!      uniformly spaced.
 
 const std = @import("std");
+const env = @import("../../env.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const model_mod = @import("../../sdk/weights/load.zig");
 const log = @import("../../sdk/util/log.zig");
@@ -39,6 +40,9 @@ const int8_attn = @import("../../sdk/blocks/dit/int8_attn.zig");
 const h3_glue = @import("glue.zig");
 const h3_split = @import("cluster.zig");
 const h3_vsa = @import("vsa.zig");
+const dit_stream_mod = @import("dit_stream.zig");
+const te_stream_mod = @import("te_stream.zig");
+const admission_mod = @import("admission.zig");
 const add_norm = @import("../../sdk/blocks/norms/add_norm.zig");
 const ane = @import("../../sdk/ane/offload.zig");
 const gen_sse = @import("../../sdk/media/progress.zig");
@@ -52,6 +56,12 @@ const rope_blk = @import("../../sdk/blocks/dit/rope.zig");
 const timestep_blk = @import("../../sdk/blocks/dit/timestep.zig");
 pub const geometry = @import("geometry.zig");
 pub const alignFrameCount = geometry.alignFrameCount;
+const tr_mod = @import("token_reduction.zig");
+
+pub fn snapEncodeFrames(n: u32) ?u32 {
+    if (n < 5) return null;
+    return 5 + ((n - 5) / 17) * 17;
+}
 pub const videoLatentT = geometry.videoLatentT;
 pub const TemporalShape = geometry.TemporalShape;
 pub const temporalShape = geometry.temporalShape;
@@ -78,10 +88,12 @@ pub const FRAME_RESCALE: f64 = 5.0 / 3.0;
 pub const VISUAL_COND_TIMESTEP: f64 = 0.999;
 pub const AUDIO_COND_TIMESTEP: f64 = 1.0;
 
-pub const CANVAS_MULTIPLE: u32 = 32;
-pub const BASE_SHORT_EDGE: u32 = 768;
-pub const MAX_PIXELS: u32 = 768 * 1344;
+pub const CANVAS_MULTIPLE = geometry.CANVAS_MULTIPLE;
+pub const BASE_SHORT_EDGE = geometry.BASE_SHORT_EDGE;
+pub const MAX_PIXELS = geometry.MAX_PIXELS;
 pub const FPS = geometry.FPS;
+pub const qwenFrameStride = geometry.qwenFrameStride;
+pub const qwenSampledFrames = geometry.qwenSampledFrames;
 pub const AUDIO_LATENT_FPS = geometry.AUDIO_LATENT_FPS;
 
 /// Defaults from the checkpoint's `model_index.json` `sigma_shift_scales`.
@@ -95,84 +107,17 @@ pub const PATCH_W = geometry.PATCH_W;
 
 // ── Frame ladder ────────────────────────────────────────────────────────────
 
-/// Snap DOWN to the same ladder, with the model's 5-frame floor. A ref2va
-/// reference video is TRIMMED rather than padded — the reference node drops
-/// frames off the end (`while n % 17 != 5: n -= 1`) because inventing frames
-/// for a reference would condition on content the user never supplied.
-pub fn alignRefFrameCount(n: u32) u32 {
-    if (n < 5) return 0; // below the floor: not a usable reference
-    var v = n;
-    while (v % 17 != 5) v -= 1;
-    return v;
-}
+pub const MIN_REF_VIDEO_FRAMES = geometry.MIN_REF_VIDEO_FRAMES;
+pub const alignRefFrameCount = geometry.alignRefFrameCount;
 
 // ── Canvas ──────────────────────────────────────────────────────────────────
 
-pub const Canvas = struct { w: u32, h: u32 };
-
-/// 768-short-edge canvas under the 768*1344 area cap, each axis rounded to 32.
-/// Note this UPSCALES a small input (640x480 -> 1024x768): it normalizes to the
-/// model's native short edge. Applied to ref2va REFERENCE videos only — the
-/// target canvas comes straight from the request.
-pub fn adaptCanvas(w: u32, h: u32) Canvas {
-    const fw: f64 = @floatFromInt(w);
-    const fh: f64 = @floatFromInt(h);
-    const ratio = fw / fh;
-    const base: f64 = @floatFromInt(BASE_SHORT_EDGE);
-    var nom_w: f64 = if (ratio >= 1.0) base * ratio else base;
-    var nom_h: f64 = if (ratio >= 1.0) base else base / ratio;
-
-    const cap: f64 = @floatFromInt(MAX_PIXELS);
-    if (nom_w * nom_h > cap) {
-        const s = @sqrt(cap / (nom_w * nom_h));
-        nom_w *= s;
-        nom_h *= s;
-    }
-    const m: f64 = @floatFromInt(CANVAS_MULTIPLE);
-    return .{
-        .w = @max(CANVAS_MULTIPLE, @as(u32, @intFromFloat(roundHalfEven(nom_w / m) * m))),
-        .h = @max(CANVAS_MULTIPLE, @as(u32, @intFromFloat(roundHalfEven(nom_h / m) * m))),
-    };
-}
-
-/// ref2va reference-image sizing. `match` scales (DOWN only) to the
-/// generation's pixel AREA; `max` scales to a 2048 short edge for identity
-/// fidelity. Reference tokens ride through EVERY sampling step, so `max` is
-/// several times slower — that is a user-facing fact, not an implementation
-/// detail, and the request docs say so.
-pub const RefImageSizing = enum { match, max };
-pub const REF_IMAGE_SHORT_EDGE: u32 = 2048;
-
-fn snap32(v: f64) u32 {
-    const m: f64 = @floatFromInt(CANVAS_MULTIPLE);
-    const r = roundHalfEven(v / m) * m;
-    return @max(CANVAS_MULTIPLE, @as(u32, @intFromFloat(r)));
-}
-
-/// The canvas a reference IMAGE is resized to before it is VAE-encoded and fed
-/// to the vision tower. Never upscales (`min(1.0, …)`) — inventing detail for
-/// a reference is worse than giving the model fewer tokens.
-pub fn refImageCanvas(w: u32, h: u32, gen_w: u32, gen_h: u32, mode: RefImageSizing) Canvas {
-    const fw: f64 = @floatFromInt(w);
-    const fh: f64 = @floatFromInt(h);
-    const scale = switch (mode) {
-        .match => @min(1.0, @sqrt((@as(f64, @floatFromInt(gen_w)) * @as(f64, @floatFromInt(gen_h))) / (fw * fh))),
-        .max => @min(1.0, @as(f64, @floatFromInt(REF_IMAGE_SHORT_EDGE)) / @as(f64, @floatFromInt(@min(w, h)))),
-    };
-    return .{ .w = snap32(fw * scale), .h = snap32(fh * scale) };
-}
-
-/// The canvas a reference VIDEO is resized to. `adaptCanvas` normalizes to the
-/// model's 768 short edge, which UPSCALES a small clip; the reference node
-/// declines that and falls back to plain /32 rounding, so a reference video is
-/// never enlarged.
-pub fn refVideoCanvas(w: u32, h: u32) Canvas {
-    const c = adaptCanvas(w, h);
-    if (w * h < c.w * c.h) {
-        return .{ .w = snap32(@floatFromInt(w)), .h = snap32(@floatFromInt(h)) };
-    }
-    return c;
-}
+pub const Canvas = geometry.Canvas;
+pub const adaptCanvas = geometry.adaptCanvas;
+pub const RefImageSizing = geometry.RefImageSizing;
+pub const REF_IMAGE_SHORT_EDGE = geometry.REF_IMAGE_SHORT_EDGE;
+pub const refImageCanvas = geometry.refImageCanvas;
+pub const refVideoCanvas = geometry.refVideoCanvas;
 
 // ── ref2va request resolution ───────────────────────────────────────────────
 //
@@ -182,17 +127,37 @@ pub fn refVideoCanvas(w: u32, h: u32) Canvas {
 // references as `<Picture i>` / `<Video k>` / `<Audio j>`. Kept separate from
 // any decoding so it can be tested without pixels.
 
-pub const MAX_REF_IMAGES: usize = 9;
-pub const MAX_REF_VIDEOS: usize = 3;
-pub const MAX_REF_AUDIOS: usize = 3;
-/// MiniMax's own limit is 12 files ACROSS all types, which the three per-type
-/// caps do not express — they sum to 15, so a set can clear every one of them
-/// and still be a set the model was never given.
-pub const MAX_REF_TOTAL: usize = 12;
+pub const MAX_REF_IMAGES = geometry.MAX_REF_IMAGES;
+pub const MAX_REF_VIDEOS = geometry.MAX_REF_VIDEOS;
+pub const MAX_REF_AUDIOS = geometry.MAX_REF_AUDIOS;
+pub const MAX_REF_TOTAL = geometry.MAX_REF_TOTAL;
+
+/// Per-request caps for `resolveRefs`. Ref2VA **generation** uses
+/// `RefLimits.generation` (MiniMax card). `/v1/video/refmods` still-image extract
+/// uses `RefLimits.refmods_visual` so ornith can stack more stills into one
+/// `.safetensors` without raising live generation limits.
+pub const RefLimits = struct {
+    max_images: usize,
+    max_videos: usize,
+    max_audios: usize,
+    max_total: usize,
+
+    pub const generation = RefLimits{
+        .max_images = MAX_REF_IMAGES,
+        .max_videos = MAX_REF_VIDEOS,
+        .max_audios = MAX_REF_AUDIOS,
+        .max_total = MAX_REF_TOTAL,
+    };
+
+    pub const refmods_visual = RefLimits{
+        .max_images = 16,
+        .max_videos = MAX_REF_VIDEOS,
+        .max_audios = MAX_REF_AUDIOS,
+        .max_total = 16,
+    };
+};
 /// The reference node's floor: below 5 frames (~0.2 s at 24 fps) there is not
 /// one latent frame to condition on.
-pub const MIN_REF_VIDEO_FRAMES: u32 = 5;
-
 /// Why a reference set cannot be served. Every arm is a NAMED 400 — a silently
 /// dropped reference is worse than a refusal, because the generation succeeds
 /// and simply ignores what the user asked it to follow.
@@ -217,60 +182,16 @@ pub const RefReject = enum {
 };
 
 /// One reference as the REQUEST describes it, before anything is decoded.
-pub const RefInput = struct {
-    kind: enum { image, video, audio },
-    /// image / video: the supplied pixel dimensions.
-    w: u32 = 0,
-    h: u32 = 0,
-    /// video: how many source frames were supplied (at 24 fps).
-    frames: u32 = 0,
-    /// audio (standalone, or a video's soundtrack): samples AT THE VAE's
-    /// 32 kHz rate, i.e. after any resample.
-    audio_samples: u32 = 0,
-    /// video only: index into the request's `ref_video_audios`, if one was
-    /// supplied for this video.
-    soundtrack_samples: ?u32 = null,
-};
+pub const RefInput = geometry.RefInput;
 
 /// A reference resolved to everything the layout, the presentation and the
 /// encoders need.
-pub const ResolvedRef = struct {
-    kind: enum { image, video, audio },
-    /// 1-based and PER TYPE: the prompt says `<Picture 2>` for the second
-    /// image even if a video came between them.
-    ordinal: u32,
-    /// Index back into the request's own per-type list, so the caller can find
-    /// the bytes it must decode.
-    src_index: usize,
-    canvas: Canvas = .{ .w = 0, .h = 0 },
-    /// video: frames after snapping DOWN to the 17k+5 ladder.
-    frames: u32 = 0,
-    latent_t: u32 = 0,
-    latent_h: u32 = 0,
-    latent_w: u32 = 0,
-    /// Latent audio frames: a video's soundtrack or a standalone audio.
-    audio_t: u32 = 0,
-    /// The `<Audio j>` ordinal a video's soundtrack takes — a soundtrack is
-    /// LABELLED like a standalone audio and shares its counter.
-    audio_ordinal: u32 = 0,
-};
+pub const ResolvedRef = geometry.ResolvedRef;
 
 /// The DiT block a resolved reference becomes. `resolveRefs` builds its own
 /// `blocks` through this, so the generation path can go ref -> block without a
 /// second mapping that could drift from it.
-pub fn refBlockFor(r: ResolvedRef) RefBlock {
-    return switch (r.kind) {
-        .image => .{ .kind = .image, .latent_h = r.latent_h, .latent_w = r.latent_w },
-        .audio => .{ .kind = .audio, .audio_t = r.audio_t },
-        .video => .{
-            .kind = .video,
-            .latent_t = r.latent_t,
-            .latent_h = r.latent_h,
-            .latent_w = r.latent_w,
-            .audio_t = r.audio_t,
-        },
-    };
-}
+pub const refBlockFor = geometry.refBlockFor;
 
 pub const RefResolution = struct {
     allocator: std.mem.Allocator,
@@ -285,10 +206,7 @@ pub const RefResolution = struct {
 
 /// Latent audio frames for a sample count — the encoder right-pads to a whole
 /// frame, so this rounds UP.
-fn audioLatentFrames(samples: u32) u32 {
-    const hop: u32 = 800; // minimax_h3_audio.HOP_LENGTH
-    return (samples + hop - 1) / hop;
-}
+pub const audioLatentFrames = geometry.audioLatentFrames;
 
 /// Resolve a request's references into presentation order and DiT blocks.
 ///
@@ -306,13 +224,21 @@ pub fn resolveRefs(
     gen_w: u32,
     gen_h: u32,
     mode: RefImageSizing,
+    limits: RefLimits,
+    audio_ordinal_base: u32,
 ) !union(enum) { ok: RefResolution, reject: RefReject } {
     // Per-type first: "too many images" is more actionable than "too many
     // files" when it is one list that is over.
-    if (images.len > MAX_REF_IMAGES) return .{ .reject = .too_many_images };
-    if (videos.len > MAX_REF_VIDEOS) return .{ .reject = .too_many_videos };
-    if (audios.len > MAX_REF_AUDIOS) return .{ .reject = .too_many_audios };
-    if (images.len + videos.len + audios.len > MAX_REF_TOTAL) return .{ .reject = .too_many_refs };
+    if (images.len > limits.max_images) return .{ .reject = .too_many_images };
+    if (videos.len > limits.max_videos) return .{ .reject = .too_many_videos };
+    if (audios.len > limits.max_audios) return .{ .reject = .too_many_audios };
+    if (images.len + videos.len + audios.len > limits.max_total) return .{ .reject = .too_many_refs };
+    var soundtrack_count: u32 = 0;
+    for (videos) |v| {
+        if (v.soundtrack_samples != null) soundtrack_count += 1;
+    }
+    if (audio_ordinal_base + soundtrack_count + audios.len > limits.max_audios)
+        return .{ .reject = .too_many_audios };
     for (videos) |v| {
         if (v.frames == 0) return .{ .reject = .empty_video };
         if (v.frames < MIN_REF_VIDEO_FRAMES) return .{ .reject = .video_too_short };
@@ -325,7 +251,7 @@ pub fn resolveRefs(
 
     var n_img: u32 = 0;
     var n_vid: u32 = 0;
-    var n_aud: u32 = 0;
+    var n_aud: u32 = audio_ordinal_base;
 
     for (images, 0..) |img, i| {
         n_img += 1;
@@ -390,30 +316,7 @@ pub fn resolveRefs(
     } };
 }
 
-/// Source-frame indices Qwen sees for a reference video: every 12th frame, i.e.
-/// 2 fps out of 24. The DiT sees ALL the frames through the VAE; the vision
-/// tower sees this subsample with timestamps, which is what the `<T.T seconds>`
-/// labels count.
-pub fn qwenFrameStride() u32 {
-    return FPS / 2;
-}
 
-pub fn qwenSampledFrames(aligned_frames: u32) u32 {
-    const stride = qwenFrameStride();
-    return (aligned_frames + stride - 1) / stride;
-}
-
-/// Python's `round`, i.e. half-to-even — NOT Zig's `@round`, which rounds half
-/// away from zero. `nom_w / 32` can land exactly on .5 (a 1360-wide nominal
-/// canvas gives 42.5), and there the two disagree by a whole 32-pixel step.
-/// Inputs here are non-negative, which is what keeps this simple.
-fn roundHalfEven(x: f64) f64 {
-    const fl = @floor(x);
-    const frac = x - fl;
-    if (frac > 0.5) return fl + 1;
-    if (frac < 0.5) return fl;
-    return if (@mod(fl, 2.0) == 0.0) fl else fl + 1;
-}
 
 // ── Dual sigma schedule ─────────────────────────────────────────────────────
 
@@ -482,7 +385,9 @@ pub const SegmentKind = enum {
     ref_img,
     ref_audio,
     audio,
+    audio_pin,
     video,
+    video_pin,
 
     pub fn fromString(s: []const u8) ?SegmentKind {
         inline for (@typeInfo(SegmentKind).@"enum".field_names) |n| {
@@ -495,8 +400,8 @@ pub const SegmentKind = enum {
     pub fn stream(self: SegmentKind) enum { text, video, audio } {
         return switch (self) {
             .text => .text,
-            .cond, .ref_img, .video => .video,
-            .ref_audio, .audio => .audio,
+            .cond, .ref_img, .video, .video_pin => .video,
+            .ref_audio, .audio, .audio_pin => .audio,
         };
     }
 
@@ -505,9 +410,9 @@ pub const SegmentKind = enum {
     /// another stream's statistics.
     pub fn modalityTag(self: SegmentKind) u32 {
         return switch (self) {
-            .video, .cond, .ref_img => 0,
+            .video, .cond, .ref_img, .video_pin => 0,
             .text => 1,
-            .audio, .ref_audio => 2,
+            .audio, .ref_audio, .audio_pin => 2,
         };
     }
 };
@@ -529,23 +434,13 @@ pub const KeyframeAnchor = enum { first, last };
 /// images → videos → standalone audio, and a video's soundtrack packs
 /// immediately BEFORE its own video rows (sharing the block's cursor origin),
 /// which is why a soundtracked video is one block and not two.
-pub const RefBlock = struct {
-    kind: enum { image, audio, video },
-    /// image / video: the block's OWN latent grid, which need not match the
-    /// target's — every reference carries its own aspect.
-    latent_h: u32 = 0,
-    latent_w: u32 = 0,
-    /// video only.
-    latent_t: u32 = 0,
-    /// Audio latent frames: a video block's soundtrack, or a standalone audio.
-    /// Zero means the block contributes no audio rows at all.
-    audio_t: u32 = 0,
-};
+pub const RefBlock = geometry.RefBlock;
 
 /// Static packed-sequence structure for one shape + conditioning signature.
 ///
-/// Layout is `[text | cond... | audio | video]`, and the target audio/video are
-/// ALWAYS the last two segments — the final layer slices them by that promise.
+/// Layout is `[text | cond... | audio(+pins) | video(+pins)]`. Pins sit at the
+/// head/tail of each target stream: `[pin head | free | pin tail]`. The final
+/// layer concatenates `.video_pin`+`.video` (and audio) in packed order.
 pub const PackedLayout = struct {
     allocator: std.mem.Allocator,
     seq_len: u32,
@@ -564,6 +459,9 @@ pub const PackedLayout = struct {
     /// vision blocks into the prompt, which is the one case where the text
     /// segment is NOT uniform in modality.
     text_tags: []const u8 = &.{},
+    /// Per-row tag on the `.video` target segment: 0 = denoise, 1 = mask-held.
+    /// Owned when non-empty; freed in `deinit`.
+    video_hold_tags: ?[]u8 = null,
     text_len: u32,
     latent_t: u32,
     latent_h: u32,
@@ -580,7 +478,7 @@ pub const PackedLayout = struct {
         keyframes: []const KeyframeAnchor,
         frame_count: u32,
     ) !PackedLayout {
-        return initFull(allocator, text_len, latent_t, latent_h, latent_w, audio_t, keyframes, frame_count, &.{});
+        return initFull(allocator, text_len, latent_t, latent_h, latent_w, audio_t, keyframes, frame_count, &.{}, 0, 0, 0, 0);
     }
 
     pub fn initFull(
@@ -593,6 +491,10 @@ pub const PackedLayout = struct {
         keyframes: []const KeyframeAnchor,
         frame_count: u32,
         refs: []const RefBlock,
+        pin_v_prefix_t: u32,
+        pin_v_suffix_t: u32,
+        pin_a_prefix_t: u32,
+        pin_a_suffix_t: u32,
     ) !PackedLayout {
         const area = @sqrt(@as(f64, @floatFromInt(latent_h)) * @as(f64, @floatFromInt(latent_w)));
         const h_axis = try axisFromSqrtArea(allocator, latent_h, PATCH_H, area);
@@ -635,7 +537,7 @@ pub const PackedLayout = struct {
 
         const seq_len = text_len + n_cond * frame_rows + ref_img_rows + ref_audio_rows + n_audio_rows + n_video_rows;
 
-        var segments = try std.ArrayList(Segment).initCapacity(allocator, 3 + n_cond + ref_segments);
+        var segments = try std.ArrayList(Segment).initCapacity(allocator, 7 + n_cond + ref_segments);
         errdefer segments.deinit(allocator);
         const position_ids = try allocator.alloc(f64, @as(usize, seq_len) * 3);
         errdefer allocator.free(position_ids);
@@ -751,26 +653,84 @@ pub const PackedLayout = struct {
             }
         }
 
-        // Target audio, then target video — always the last two segments.
-        try segments.append(allocator, .{ .start = row, .end = row + n_audio_rows, .kind = .audio });
-        writeAudioGrid(position_ids, row, cursor, audio_t, target_w_low, target_w_high);
-        for (0..n_audio_rows) |_| {
-            audio_update[audio_row] = true;
-            audio_row += 1;
+        // Target audio, then target video. Pins may sit at the head (extend),
+        // tail (prepend), or both (bridge / loop): `[pin head | free | pin tail]`.
+        std.debug.assert(pin_a_prefix_t + pin_a_suffix_t <= audio_t);
+        std.debug.assert(pin_v_prefix_t + pin_v_suffix_t <= latent_t);
+        var a_t_off: u32 = 0;
+        if (pin_a_prefix_t > 0) {
+            const pin_a_rows = pin_a_prefix_t * 2;
+            try segments.append(allocator, .{ .start = row, .end = row + pin_a_rows, .kind = .audio_pin });
+            writeAudioGridOffset(position_ids, row, cursor, 0, pin_a_prefix_t, target_w_low, target_w_high);
+            for (0..pin_a_rows) |_| {
+                audio_update[audio_row] = true;
+                audio_row += 1;
+            }
+            row += pin_a_rows;
+            a_t_off += pin_a_prefix_t;
         }
-        row += n_audio_rows;
+        const mid_a_t = audio_t - pin_a_prefix_t - pin_a_suffix_t;
+        if (mid_a_t > 0) {
+            const mid_a_rows = mid_a_t * 2;
+            try segments.append(allocator, .{ .start = row, .end = row + mid_a_rows, .kind = .audio });
+            writeAudioGridOffset(position_ids, row, cursor, a_t_off, mid_a_t, target_w_low, target_w_high);
+            for (0..mid_a_rows) |_| {
+                audio_update[audio_row] = true;
+                audio_row += 1;
+            }
+            row += mid_a_rows;
+            a_t_off += mid_a_t;
+        }
+        if (pin_a_suffix_t > 0) {
+            const pin_a_rows = pin_a_suffix_t * 2;
+            try segments.append(allocator, .{ .start = row, .end = row + pin_a_rows, .kind = .audio_pin });
+            writeAudioGridOffset(position_ids, row, cursor, a_t_off, pin_a_suffix_t, target_w_low, target_w_high);
+            for (0..pin_a_rows) |_| {
+                audio_update[audio_row] = true;
+                audio_row += 1;
+            }
+            row += pin_a_rows;
+        }
 
-        try segments.append(allocator, .{ .start = row, .end = row + n_video_rows, .kind = .video, .grid = .{ latent_t, @intCast(h_axis.len), @intCast(w_axis.len) } });
         const t_grid = try videoTGrid(allocator, latent_t, cursor);
         defer allocator.free(t_grid);
-        for (t_grid, 0..) |tv, f| {
-            writeFrameGrid(position_ids, row + @as(u32, @intCast(f)) * frame_rows, tv, h_axis, w_axis);
+        if (pin_v_prefix_t > 0) {
+            const pin_v_rows = pin_v_prefix_t * frame_rows;
+            try segments.append(allocator, .{ .start = row, .end = row + pin_v_rows, .kind = .video_pin, .grid = .{ pin_v_prefix_t, @intCast(h_axis.len), @intCast(w_axis.len) } });
+            for (0..pin_v_prefix_t) |f| {
+                writeFrameGrid(position_ids, row + @as(u32, @intCast(f)) * frame_rows, t_grid[f], h_axis, w_axis);
+            }
+            for (0..pin_v_rows) |_| {
+                img_update[img_row] = true;
+                img_row += 1;
+            }
+            row += pin_v_rows;
         }
-        for (0..n_video_rows) |_| {
-            img_update[img_row] = true;
-            img_row += 1;
+        const mid_v_t = latent_t - pin_v_prefix_t - pin_v_suffix_t;
+        if (mid_v_t > 0) {
+            const mid_v_rows = mid_v_t * frame_rows;
+            try segments.append(allocator, .{ .start = row, .end = row + mid_v_rows, .kind = .video, .grid = .{ mid_v_t, @intCast(h_axis.len), @intCast(w_axis.len) } });
+            for (0..mid_v_t) |f| {
+                writeFrameGrid(position_ids, row + @as(u32, @intCast(f)) * frame_rows, t_grid[pin_v_prefix_t + f], h_axis, w_axis);
+            }
+            for (0..mid_v_rows) |_| {
+                img_update[img_row] = true;
+                img_row += 1;
+            }
+            row += mid_v_rows;
         }
-        row += n_video_rows;
+        if (pin_v_suffix_t > 0) {
+            const pin_v_rows = pin_v_suffix_t * frame_rows;
+            try segments.append(allocator, .{ .start = row, .end = row + pin_v_rows, .kind = .video_pin, .grid = .{ pin_v_suffix_t, @intCast(h_axis.len), @intCast(w_axis.len) } });
+            for (0..pin_v_suffix_t) |f| {
+                writeFrameGrid(position_ids, row + @as(u32, @intCast(f)) * frame_rows, t_grid[pin_v_prefix_t + mid_v_t + f], h_axis, w_axis);
+            }
+            for (0..pin_v_rows) |_| {
+                img_update[img_row] = true;
+                img_row += 1;
+            }
+            row += pin_v_rows;
+        }
 
         std.debug.assert(row == seq_len);
         std.debug.assert(img_row == img_update.len);
@@ -795,18 +755,58 @@ pub const PackedLayout = struct {
         self.allocator.free(self.position_ids);
         self.allocator.free(self.img_update);
         self.allocator.free(self.audio_update);
+        if (self.video_hold_tags) |t| self.allocator.free(t);
         self.* = undefined;
     }
 
-    /// The target video segment — the final layer's slice. Last segment by
-    /// construction.
+    /// The free (denoised) target video segment. Pins sit beside it as `.video_pin`.
     pub fn videoSegment(self: *const PackedLayout) Segment {
-        return self.segments[self.segments.len - 1];
+        for (self.segments) |seg| if (seg.kind == .video) return seg;
+        unreachable;
     }
 
-    /// The target audio segment — second to last by construction.
+    pub fn tokenReductionLayoutInput(self: *const PackedLayout) ?tr_mod.LayoutInput {
+        var video_start: ?u32 = null;
+        var video_rows: u32 = 0;
+        for (self.segments) |seg| {
+            switch (seg.kind) {
+                .video, .video_pin => {
+                    if (video_start == null) video_start = seg.start;
+                    video_rows += seg.end - seg.start;
+                },
+                else => {},
+            }
+        }
+        const vs = video_start orelse return null;
+        return .{
+            .seq_len = self.seq_len,
+            .video_target_start = vs,
+            .video_rows = video_rows,
+            .latent_t = self.latent_t,
+            .latent_h = self.latent_h,
+            .latent_w = self.latent_w,
+        };
+    }
+
+    /// The free (denoised) target audio segment. Pins sit beside it as `.audio_pin`; an image
+    /// layout has none, so only a caller that knows it has audio rows may ask.
     pub fn audioSegment(self: *const PackedLayout) Segment {
-        return self.segments[self.segments.len - 2];
+        for (self.segments) |seg| if (seg.kind == .audio) return seg;
+        unreachable;
+    }
+
+    /// Rows the last layer emits for one stream: its target segment plus its pins, in packed order.
+    /// Zero only when the layout carries no rows for that stream at all — an image layout has no
+    /// audio rows, while a target whose pins take every row still has all of them.
+    pub fn streamRows(self: *const PackedLayout, kinds: []const SegmentKind) u32 {
+        var n: u32 = 0;
+        for (self.segments) |seg| {
+            for (kinds) |k| if (seg.kind == k) {
+                n += seg.end - seg.start;
+                break;
+            };
+        }
+        return n;
     }
 
     /// The packed order as VSA reads it: one dense run per segment (keyframe rows as one run, as
@@ -827,10 +827,7 @@ pub const PackedLayout = struct {
     }
 };
 
-/// Rows one latent frame of a reference block contributes.
-fn refFrameRows(b: RefBlock) u32 {
-    return (b.latent_h / PATCH_H) * (b.latent_w / PATCH_W);
-}
+const refFrameRows = geometry.refFrameRows;
 
 /// A reference block's OWN area-normalized position axes. Every reference keeps
 /// its own aspect, so it cannot borrow the target's grid — the coordinates are
@@ -871,8 +868,12 @@ fn writeFrameGrid(pos: []f64, row: u32, t: f64, h_axis: []const f64, w_axis: []c
 /// w is pinned to the spatial grid's two extremes so the two channels occupy
 /// distinct positions rather than colliding.
 fn writeAudioGrid(pos: []f64, row: u32, cursor: f64, audio_t: u32, w_low: f64, w_high: f64) void {
+    writeAudioGridOffset(pos, row, cursor, 0, audio_t, w_low, w_high);
+}
+
+fn writeAudioGridOffset(pos: []f64, row: u32, cursor: f64, t_offset: u32, audio_t: u32, w_low: f64, w_high: f64) void {
     for (0..audio_t) |i| {
-        const t = cursor + @as(f64, @floatFromInt(i));
+        const t = cursor + @as(f64, @floatFromInt(t_offset + i));
         const a = (row + i) * 3;
         pos[a + 0] = t;
         pos[a + 1] = 0;
@@ -1179,6 +1180,25 @@ const AttnW = struct {
         self.out.deinit();
         if (self.gate) |*g| g.deinit();
     }
+
+    fn loadStreamed(w: *const Weights, a: std.mem.Allocator, prefix: []const u8, cfg: Config, dt: mlx.mlx_dtype, s: S, st: []const dit_stream_mod.StreamTensor) !AttnW {
+        const qw = dit_stream_mod.specFor(st, "attn.qkv_proj", "weight") orelse return error.DitStreamPlan;
+        const qs = dit_stream_mod.specFor(st, "attn.qkv_proj", "scales") orelse return error.DitStreamPlan;
+        const qb = dit_stream_mod.specFor(st, "attn.qkv_proj", "biases") orelse return error.DitStreamPlan;
+        const ow = dit_stream_mod.specFor(st, "attn.out_proj", "weight") orelse return error.DitStreamPlan;
+        const os = dit_stream_mod.specFor(st, "attn.out_proj", "scales") orelse return error.DitStreamPlan;
+        const ob = dit_stream_mod.specFor(st, "attn.out_proj", "biases") orelse return error.DitStreamPlan;
+        var qkv = try dit_stream_mod.placeholderLinear(a, qw, qs, qb, cfg.hidden_size, dt, s);
+        errdefer qkv.deinit();
+        var out_l = try dit_stream_mod.placeholderLinear(a, ow, os, ob, cfg.innerDim(), dt, s);
+        errdefer out_l.deinit();
+        return .{
+            .qkv = .{ .fused = qkv },
+            .q_norm = try ownWeightAs(w, a, prefix, ".q_norm.weight", dt, s),
+            .k_norm = try ownWeightAs(w, a, prefix, ".k_norm.weight", dt, s),
+            .out = .{ .full = out_l },
+        };
+    }
 };
 
 const MlpW = struct {
@@ -1206,6 +1226,20 @@ const MlpW = struct {
     fn deinit(self: *MlpW) void {
         self.fc1.deinit();
         self.fc2.deinit();
+    }
+
+    fn loadStreamed(_: *const Weights, a: std.mem.Allocator, _: []const u8, cfg: Config, dt: mlx.mlx_dtype, s: S, st: []const dit_stream_mod.StreamTensor) !MlpW {
+        const f1w = dit_stream_mod.specFor(st, "mlp.fc1", "weight") orelse return error.DitStreamPlan;
+        const f1s = dit_stream_mod.specFor(st, "mlp.fc1", "scales") orelse return error.DitStreamPlan;
+        const f1b = dit_stream_mod.specFor(st, "mlp.fc1", "biases") orelse return error.DitStreamPlan;
+        const f2w = dit_stream_mod.specFor(st, "mlp.fc2", "weight") orelse return error.DitStreamPlan;
+        const f2s = dit_stream_mod.specFor(st, "mlp.fc2", "scales") orelse return error.DitStreamPlan;
+        const f2b = dit_stream_mod.specFor(st, "mlp.fc2", "biases") orelse return error.DitStreamPlan;
+        var fc1 = try dit_stream_mod.placeholderLinear(a, f1w, f1s, f1b, cfg.hidden_size, dt, s);
+        errdefer fc1.deinit();
+        var fc2 = try dit_stream_mod.placeholderLinear(a, f2w, f2s, f2b, cfg.ffn_hidden_size, dt, s);
+        errdefer fc2.deinit();
+        return .{ .fc1 = .{ .full = fc1 }, .fc2 = .{ .full = fc2 } };
     }
 };
 
@@ -1406,8 +1440,10 @@ const BlockW = struct {
     /// Null after AdaLN precompute has folded this block's modulation into
     /// `Model.adaln_tables` and released the 260M-param weight.
     adaln: ?AdalnW,
+    /// qkv/out/fc arrays are slot-borrowed; `deinit` must not free them.
+    stream_borrow: bool = false,
 
-    fn load(w: *const Weights, a: std.mem.Allocator, idx: u32, cfg: Config, dt: mlx.mlx_dtype, s: S) !BlockW {
+    fn load(w: *const Weights, a: std.mem.Allocator, idx: u32, cfg: Config, dt: mlx.mlx_dtype, s: S, stream_tensors: ?[]const dit_stream_mod.StreamTensor) !BlockW {
         const pfx = try std.fmt.allocPrint(a, "blocks.{d}", .{idx});
         defer a.free(pfx);
         const attn_p = try std.fmt.allocPrint(a, "{s}.attn", .{pfx});
@@ -1416,12 +1452,17 @@ const BlockW = struct {
         defer a.free(mlp_p);
         const adaln_p = try std.fmt.allocPrint(a, "{s}.adaln_proj", .{pfx});
         defer a.free(adaln_p);
+        const stream: ?[]const dit_stream_mod.StreamTensor = if (stream_tensors) |st|
+            if (st.len > 0) st else null
+        else
+            null;
         var r: BlockW = .{
             .norm1 = try ownWeightAs(w, a, pfx, ".norm1.weight", dt, s),
             .norm2 = try ownWeightAs(w, a, pfx, ".norm2.weight", dt, s),
-            .attn = try AttnW.load(w, a, attn_p, cfg, dt, s),
-            .mlp = try MlpW.load(w, a, mlp_p, cfg, dt, s),
+            .attn = if (stream) |st| try AttnW.loadStreamed(w, a, attn_p, cfg, dt, s, st) else try AttnW.load(w, a, attn_p, cfg, dt, s),
+            .mlp = if (stream) |st| try MlpW.loadStreamed(w, a, mlp_p, cfg, dt, s, st) else try MlpW.load(w, a, mlp_p, cfg, dt, s),
             .adaln = try AdalnW.load(w, a, adaln_p, cfg, 6, 3, dt, s),
+            .stream_borrow = stream != null,
         };
         errdefer r.deinit();
         return r;
@@ -1429,8 +1470,14 @@ const BlockW = struct {
     fn deinit(self: *BlockW) void {
         _ = mlx.mlx_array_free(self.norm1);
         _ = mlx.mlx_array_free(self.norm2);
-        self.attn.deinit();
-        self.mlp.deinit();
+        if (self.stream_borrow) {
+            _ = mlx.mlx_array_free(self.attn.q_norm);
+            _ = mlx.mlx_array_free(self.attn.k_norm);
+            if (self.attn.gate) |*g| g.deinit();
+        } else {
+            self.attn.deinit();
+            self.mlp.deinit();
+        }
         if (self.adaln) |*ad| ad.deinit();
     }
 };
@@ -1488,7 +1535,17 @@ pub fn buildRope(
     dt: mlx.mlx_dtype,
     s: S,
 ) !RopeTables {
-    const n = layout.seq_len;
+    return ropeFromPositions(allocator, layout.position_ids, layout.seq_len, inv_freq, dt, s);
+}
+
+fn ropeFromPositions(
+    allocator: std.mem.Allocator,
+    pos_f64: []const f64,
+    n: u32,
+    inv_freq: mlx.mlx_array,
+    dt: mlx.mlx_dtype,
+    s: S,
+) !RopeTables {
     const nf = mlx.getShape(inv_freq)[0]; // 16
     const half: usize = @as(usize, @intCast(nf)) * 3; // 48
 
@@ -1496,7 +1553,7 @@ pub fn buildRope(
     // and casts here, so this cast is the reference's, not a shortcut.
     const pos_f32 = try allocator.alloc(f32, @as(usize, n) * 3);
     defer allocator.free(pos_f32);
-    for (layout.position_ids, 0..) |v, i| pos_f32[i] = @floatCast(v);
+    for (pos_f64[0 .. @as(usize, n) * 3], 0..) |v, i| pos_f32[i] = @floatCast(v);
 
     const shape = [_]c_int{ @intCast(n), 3, 1 };
     const pos = mlx.mlx_array_new_data(pos_f32.ptr, &shape, 3, mlx.mlx_dtype.float32);
@@ -1800,9 +1857,116 @@ fn buildRowMod(a: std.mem.Allocator, seq: u32, runs: []const ModRun) !mlx.mlx_ar
     return mlx.mlx_array_new_data(rows.ptr, &shape, 1, .int32);
 }
 
+fn modRowForFullRow(runs: []const ModRun, full_row: u32) u32 {
+    for (runs) |r| {
+        if (full_row >= r.start and full_row < r.end) return r.mod_row;
+    }
+    return 0;
+}
+
+/// Per reduced row, the modulation row of its pooled source (h3c `reduced_row_maps`).
+fn buildRowModReduced(a: std.mem.Allocator, plan: *const tr_mod.Plan, runs: []const ModRun) !mlx.mlx_array {
+    const seq = plan.reduced_rows;
+    const rows = try a.alloc(i32, seq);
+    defer a.free(rows);
+    for (0..seq) |ri| rows[ri] = @intCast(modRowForFullRow(runs, plan.pairs_first[ri]));
+    const shape = [_]c_int{@intCast(seq)};
+    return mlx.mlx_array_new_data(rows.ptr, &shape, 1, .int32);
+}
+
+/// Reduced RoPE from the midpoint of each pair's (t,h,w), then the same
+/// inv_freq angles as the full tables (h3c `prepare_rope`). Averaging cos/sin,
+/// or copying the even token, shifts the pair a half column left of h3c.
+fn buildReducedRope(
+    a: std.mem.Allocator,
+    positions: []const f64,
+    inv_freq: mlx.mlx_array,
+    plan: *const tr_mod.Plan,
+    dt: mlx.mlx_dtype,
+    s: S,
+) !RopeTables {
+    if (positions.len < @as(usize, plan.full_rows) * 3) return error.TokenReductionShape;
+    const mid = try a.alloc(f64, @as(usize, plan.reduced_rows) * 3);
+    defer a.free(mid);
+    for (0..plan.reduced_rows) |ri| {
+        const f: usize = plan.pairs_first[ri];
+        const se: usize = plan.pairs_second[ri];
+        for (0..3) |ax| mid[ri * 3 + ax] = (positions[f * 3 + ax] + positions[se * 3 + ax]) * 0.5;
+    }
+    return ropeFromPositions(a, mid, plan.reduced_rows, inv_freq, dt, s);
+}
+
+/// Contiguous runs over `plan.reduced_rows` for `modGate` / `modScaleShift` after pairing.
+fn modRunsReduced(a: std.mem.Allocator, plan: *const tr_mod.Plan, runs: []const ModRun) ![]ModRun {
+    var list: std.ArrayList(ModRun) = .empty;
+    errdefer list.deinit(a);
+    var row: u32 = 0;
+    while (row < plan.reduced_rows) {
+        const mr = modRowForFullRow(runs, plan.pairs_first[row]);
+        var end = row + 1;
+        while (end < plan.reduced_rows and modRowForFullRow(runs, plan.pairs_first[end]) == mr) : (end += 1) {}
+        try list.append(a, .{ .start = row, .end = end, .mod_row = mr });
+        row = end;
+    }
+    return try list.toOwnedSlice(a);
+}
+
+fn shape2(x: mlx.mlx_array) struct { r: c_int, c: c_int } {
+    const shp = mlx.getShape(x);
+    return .{
+        .r = if (shp.len > 0) shp[0] else 0,
+        .c = if (shp.len > 1) shp[1] else 0,
+    };
+}
+
+/// Pending MLP output and the hidden state must be the same shape before a gated add.
+/// A domain change (pool or restore) that leaves `pend` behind broadcasts
+/// `(video_rows, hidden)` against the reduced slice and dies inside MLX.
+fn guardSameShape(h: mlx.mlx_array, other: mlx.mlx_array) !void {
+    const hs = mlx.getShape(h);
+    const os = mlx.getShape(other);
+    if (hs.len != os.len or (hs.len > 0 and hs[0] != os[0]) or (hs.len > 1 and hs[1] != os[1])) {
+        const hd = shape2(h);
+        const od = shape2(other);
+        log.err("[minimax-h3] token_reduction pending ({d},{d}) != hidden ({d},{d})\n", .{ od.r, od.c, hd.r, hd.c });
+        return error.TokenReductionShape;
+    }
+}
+
+fn ropeSeqLen(rope: RopeTables) u32 {
+    const shp = mlx.getShape(rope.cos);
+    const ax: usize = if (shp.len == 4) 1 else 0;
+    return @intCast(shp[ax]);
+}
+
+/// Row map and RoPE must describe the sequence `h` is on after a pool or restore.
+fn guardActiveMeta(rows: u32, row_mod: mlx.mlx_array, rope: RopeTables) !void {
+    if (row_mod.ctx != null) {
+        const shp = mlx.getShape(row_mod);
+        const n: u32 = if (shp.len == 0) 0 else @intCast(shp[0]);
+        if (n != rows) {
+            log.err("[minimax-h3] token_reduction row_mod {d} != rows {d}\n", .{ n, rows });
+            return error.TokenReductionShape;
+        }
+    }
+    if (rope.cos.ctx != null and ropeSeqLen(rope) != rows) {
+        log.err("[minimax-h3] token_reduction rope {d} != rows {d}\n", .{ ropeSeqLen(rope), rows });
+        return error.TokenReductionShape;
+    }
+}
+
+/// `owner` is the only handle freed. `fused.row_mod` is a borrowed alias, refreshed
+/// after the replacement exists so a failed build does not drop the live map.
+fn replaceOwnedRowMod(owner: *mlx.mlx_array, fused: *?FusedMod, next: mlx.mlx_array) void {
+    if (owner.ctx != null) _ = mlx.mlx_array_free(owner.*);
+    owner.* = next;
+    if (fused.*) |*f| f.row_mod = owner.*;
+}
+
 /// `h += pending` by the chain (`modGate`); the fallback for anything that is not the fused seam.
 fn applyPending(h: *mlx.mlx_array, pend: *?PendingGate, runs: []const ModRun, a: std.mem.Allocator, s: S) !void {
     var p = pend.* orelse return;
+    try guardSameShape(h.*, p.x);
     const h1 = try modGate(h.*, p.gate, p.x, runs, a, s);
     _ = mlx.mlx_array_free(h.*);
     h.* = h1;
@@ -1810,10 +1974,48 @@ fn applyPending(h: *mlx.mlx_array, pend: *?PendingGate, runs: []const ModRun, a:
     pend.* = null;
 }
 
+/// Fold the reduced pending MLP residual, then expand `h` and put runs, the row
+/// map, and RoPE back on the full sequence. Pending is an increment in the reduced
+/// domain: applying it after unpool broadcasts a short residual onto full video rows.
+fn restoreTokenDomain(
+    h: *mlx.mlx_array,
+    pend: *?PendingGate,
+    tr_state: *tr_mod.State,
+    plan: *const tr_mod.Plan,
+    full_runs: []const ModRun,
+    full_rope: RopeTables,
+    runs_active: *[]const ModRun,
+    reduced_owned: *?[]ModRun,
+    row_mod: *mlx.mlx_array,
+    fused: *?FusedMod,
+    paired_rope: *?RopeTables,
+    active_rope: *RopeTables,
+    a: std.mem.Allocator,
+    s: S,
+) !void {
+    try applyPending(h, pend, runs_active.*, a, s);
+    try tr_state.leaveBeforeRestore(h, plan, a, s);
+    const next_mod: ?mlx.mlx_array = if (fused.*) |_|
+        try buildRowMod(a, @intCast(mlx.getShape(h.*)[0]), full_runs)
+    else
+        null;
+    if (next_mod) |next| replaceOwnedRowMod(row_mod, fused, next);
+    if (reduced_owned.*) |rs| {
+        a.free(rs);
+        reduced_owned.* = null;
+    }
+    runs_active.* = full_runs;
+    if (paired_rope.*) |*r| r.deinit();
+    paired_rope.* = null;
+    active_rope.* = full_rope;
+    try guardActiveMeta(@intCast(mlx.getShape(h.*)[0]), row_mod.*, active_rope.*);
+}
+
 /// The seam between two sublayers: `h += pending` (when there is one), then
 /// `rmsnorm(h) * w * (1 + scale) + shift`. `h` is replaced and `pend` cleared. One dispatch when
 /// `add_norm.gateNormMod` serves the shape, the op chain it is bit-equal to otherwise.
 fn gateNormMod(h: *mlx.mlx_array, pend: *?PendingGate, w: mlx.mlx_array, shift: mlx.mlx_array, scale: mlx.mlx_array, fused: ?FusedMod, runs: []const ModRun, a: std.mem.Allocator, norm_eps: f32, s: S) !mlx.mlx_array {
+    if (pend.*) |p| try guardSameShape(h.*, p.x);
     if (fused) |f| {
         if (try add_norm.gateNormMod(h.*, if (pend.*) |g| .{ .x = g.x, .gate = g.gate } else null, w, scale, shift, f.row_mod, f.eps, s)) |o| {
             if (pend.*) |*p| {
@@ -1835,7 +2037,7 @@ fn gateNormMod(h: *mlx.mlx_array, pend: *?PendingGate, w: mlx.mlx_array, shift: 
 
 // ── Timestep rows ───────────────────────────────────────────────────────────
 
-pub const MAX_UNIQUE_T = 4;
+pub const MAX_UNIQUE_T = geometry.MAX_UNIQUE_T;
 
 /// The distinct timesteps a forward needs, and the per-run modulation rows.
 ///
@@ -1896,11 +2098,15 @@ pub fn buildTimestepPlan(
     shift_v: f64,
     shift_a: f64,
     aug: StepClock,
+    direct_audio_sigma: ?f64,
 ) !TimestepPlan {
     const t_v = 1.0 - sigma_v;
-    const t_a = 1.0 - aug.max_t * timeShiftSigma(sigma_v / aug.max_t, shift_v, shift_a);
+  const t_a = if (direct_audio_sigma) |sa| 1.0 - sa else 1.0 - aug.max_t * timeShiftSigma(sigma_v / aug.max_t, shift_v, shift_a);
     const video: TimePair = if (aug.endpoint) |e| .{ .t = t_v, .r = 1.0 - e } else .same(t_v);
-    const audio: TimePair = if (aug.endpoint) |e| .{ .t = t_a, .r = 1.0 - aug.max_t * timeShiftSigma(e / aug.max_t, shift_v, shift_a) } else .same(t_a);
+    const audio: TimePair = if (aug.endpoint) |e| .{
+        .t = t_a,
+        .r = if (direct_audio_sigma != null) 1.0 - e else 1.0 - aug.max_t * timeShiftSigma(e / aug.max_t, shift_v, shift_a),
+    } else .same(t_a);
     const vis_cond = TimePair.same(@max(t_v, aug.visual));
     const aud_cond = TimePair.same(@max(t_a, aug.audio));
 
@@ -1917,10 +2123,18 @@ pub fn buildTimestepPlan(
     var has_vis_cond = false;
     var has_aud_cond = false;
     for (layout.segments) |seg| switch (seg.kind) {
-        .cond, .ref_img => has_vis_cond = true,
-        .ref_audio => has_aud_cond = true,
+        .cond, .ref_img, .video_pin => has_vis_cond = true,
+        .ref_audio, .audio_pin => has_aud_cond = true,
         else => {},
     };
+    if (layout.video_hold_tags) |tags| {
+        for (tags) |t| {
+            if (t != 0) {
+                has_vis_cond = true;
+                break;
+            }
+        }
+    }
     add(&uniq, &n, video);
     if (layout.audio_update.len > 0) add(&uniq, &n, audio);
     if (has_vis_cond) add(&uniq, &n, vis_cond);
@@ -1936,8 +2150,8 @@ pub fn buildTimestepPlan(
 
     // One run per segment, EXCEPT a text segment carrying vision blocks: those
     // rows mix modalities, so the reference resolves them into tag runs here.
-    // Sized for the worst case (every text row its own run) and trimmed.
-    const cap = layout.segments.len + layout.text_tags.len;
+    // Sized for the worst case (every text/mask-hold row its own run) and trimmed.
+    const cap = layout.segments.len + layout.text_tags.len + (if (layout.video_hold_tags) |t| t.len else 0);
     var runs = try allocator.alloc(ModRun, cap);
     errdefer allocator.free(runs);
     var nr: usize = 0;
@@ -1946,8 +2160,8 @@ pub fn buildTimestepPlan(
         const t = switch (seg.kind) {
             .text, .video => video,
             .audio => audio,
-            .cond, .ref_img => vis_cond,
-            .ref_audio => aud_cond,
+            .cond, .ref_img, .video_pin => vis_cond,
+            .ref_audio, .audio_pin => aud_cond,
         };
         // Row = t_row * modalities + tag. The `* 3` is the AdaLN reshape's
         // modality stride, not an arbitrary constant.
@@ -1968,6 +2182,30 @@ pub fn buildTimestepPlan(
                 }
             }
             continue;
+        }
+        if (seg.kind == .video) {
+            if (layout.video_hold_tags) |tags| {
+                const span = seg.end - seg.start;
+                if (tags.len == span) {
+                    var run_start: u32 = 0;
+                    var i: u32 = 1;
+                    while (i <= span) : (i += 1) {
+                        if (i == span or tags[i] != tags[run_start]) {
+                            const hold = tags[run_start] != 0;
+                            const tp = if (hold) vis_cond else video;
+                            const rb = rowOf(uniq[0..n], tp) * 3;
+                            runs[nr] = .{
+                                .start = seg.start + run_start,
+                                .end = seg.start + i,
+                                .mod_row = rb + seg.kind.modalityTag(),
+                            };
+                            nr += 1;
+                            run_start = i;
+                        }
+                    }
+                    continue;
+                }
+            }
         }
         runs[nr] = .{ .start = seg.start, .end = seg.end, .mod_row = row_base + seg.kind.modalityTag() };
         nr += 1;
@@ -2042,8 +2280,9 @@ pub fn buildTimestepPlanGlobal(
     shift_a: f64,
     aug: StepClock,
     global_ts: []const TimePair,
+    direct_audio_sigma: ?f64,
 ) !TimestepPlan {
-    var p = try buildTimestepPlan(allocator, layout, sigma_v, shift_v, shift_a, aug);
+    var p = try buildTimestepPlan(allocator, layout, sigma_v, shift_v, shift_a, aug, direct_audio_sigma);
     errdefer p.deinit();
     for (p.runs) |*r| {
         const t = p.unique_t[r.mod_row / 3];
@@ -2068,13 +2307,23 @@ pub fn collectScheduleTs(
     shift_a: f64,
     aug: StepClock,
     two_time: bool,
+    audio_only: bool,
 ) ![]TimePair {
     var list: std.ArrayList(TimePair) = .empty;
     errdefer list.deinit(allocator);
+    const sigma_v_hold = 1.0 - VISUAL_COND_TIMESTEP;
     for (sigmas[0 .. sigmas.len - 1], sigmas[1..]) |sig, next| {
         var clock = aug;
         clock.endpoint = if (two_time) next else null;
-        var p = try buildTimestepPlan(allocator, layout, sig, shift_v, shift_a, clock);
+        var p = try buildTimestepPlan(
+            allocator,
+            layout,
+            if (audio_only) sigma_v_hold else sig,
+            shift_v,
+            shift_a,
+            clock,
+            if (audio_only) sig else null,
+        );
         defer p.deinit();
         for (p.unique_t[0..p.n_unique]) |t| {
             const seen = for (list.items) |e| {
@@ -2228,8 +2477,17 @@ pub const Model = struct {
     /// count is known and torn down with the model.
     ane_eng: ?*ane.AnePrefill = null,
     ane_rest: []AneRestMlp = &.{},
+    dit_streamer: ?*dit_stream_mod.BlockStreamer = null,
+    /// Set for one denoise forward when `token_reduction` is on.
+    tr_denoise: ?struct { step: u32, steps: u32 } = null,
+    /// Borrowed for the generate scope; built from `PackedLayout` when token reduction is on.
+    tr_plan: ?*const tr_mod.Plan = null,
 
     pub fn load(allocator: std.mem.Allocator, w: *Weights, cfg: Config, dt: mlx.mlx_dtype, s: S) !Model {
+        return loadInner(allocator, w, cfg, dt, s, null);
+    }
+
+    fn loadInner(allocator: std.mem.Allocator, w: *Weights, cfg: Config, dt: mlx.mlx_dtype, s: S, stream_plan: ?*const dit_stream_mod.Plan) !Model {
         var m: Model = undefined;
         m.allocator = allocator;
         m.cfg = cfg;
@@ -2239,6 +2497,14 @@ pub const Model = struct {
         m.vsa = null;
         m.ane_eng = null;
         m.ane_rest = &.{};
+        m.dit_streamer = null;
+        // Every optional feature is OFF until a request turns it on. `m` is an `undefined` aggregate,
+        // so the `= null` declarations on these fields do not initialize them: a caller that never
+        // passes through `generateOne` (a cluster worker's `calibrate`, the direct-forward parity
+        // test) would read whatever the stack held — and `runBlocks` treats a non-null pair as the
+        // reduced domain.
+        m.tr_denoise = null;
+        m.tr_plan = null;
 
         const f32t = mlx.mlx_dtype.float32;
         // These stay fp32 because the CHECKPOINT stores them fp32 — the patch
@@ -2278,7 +2544,11 @@ pub const Model = struct {
 
         m.blocks = try allocator.alloc(BlockW, cfg.num_layers);
         for (m.blocks, 0..) |*b, i| {
-            b.* = try BlockW.load(w, allocator, @intCast(i), cfg, dt, s);
+            const bp: ?[]const dit_stream_mod.StreamTensor = if (stream_plan) |p|
+                if (p.by_block[i].items.len > 0) p.by_block[i].items else null
+            else
+                null;
+            b.* = try BlockW.load(w, allocator, @intCast(i), cfg, dt, s, bp);
             if (w8a8.w8a8State().enabled) w.dropBlock("blocks.{d}.", i);
         }
 
@@ -2314,6 +2584,8 @@ pub const Model = struct {
         if (self.final_adaln) |*fa| fa.deinit();
         if (self.adaln_tables) |*t| t.deinit();
         self.aneDeinit();
+        if (self.dit_streamer) |st| st.deinit();
+        self.dit_streamer = null;
     }
 
     fn aneDeinit(self: *Model) void {
@@ -2774,7 +3046,6 @@ pub const Model = struct {
         const video_embed = try astype(ve32, self.dtype, s);
         defer _ = mlx.mlx_array_free(video_embed);
         // An image layout has no audio rows (and an image DiT no audio stream).
-        const aseg = layout.audioSegment();
         var audio_embed = mlx.mlx_array{ .ctx = null };
         defer _ = mlx.mlx_array_free(audio_embed);
         if (layout.audio_update.len > 0) {
@@ -2846,11 +3117,11 @@ pub const Model = struct {
             _ = mlx.mlx_array_free(h);
             h = mine.h;
             mine.h = .{ .ctx = null };
-            try self.runBlocks(&h, t_emb, zero_mods, mine.runs, mine.rope, layout, attn_bcast, attn_refresh, s);
+            try @constCast(self).runBlocks(&h, t_emb, zero_mods, mine.runs, mine.rope, layout, attn_bcast, attn_refresh, s);
             const whole = try sp.collectRows(h, s);
             _ = mlx.mlx_array_free(h);
             h = whole;
-        } else try self.runBlocks(&h, t_emb, zero_mods, plan.runs, rope, layout, attn_bcast, attn_refresh, s);
+        } else try @constCast(self).runBlocks(&h, t_emb, zero_mods, plan.runs, rope, layout, attn_bcast, attn_refresh, s);
         defer _ = mlx.mlx_array_free(h);
 
         // Final layer: 1 modality, so the mod row is just the timestep row.
@@ -2865,22 +3136,22 @@ pub const Model = struct {
         defer if (fmods_owned) for (&fmods) |*p| {
             _ = mlx.mlx_array_free(p.*);
         };
-        const vseg = layout.videoSegment();
-        const vout = try self.finalHead(h, fmods[0], fmods[1], vseg, plan.timestepRow(vseg), heads.video_w, heads.video_b, s);
-        errdefer _ = mlx.mlx_array_free(vout);
+        const video = blk: {
+            const vout = try concatTargetStreamHead(self, h, fmods, layout, plan, &.{ .video_pin, .video }, heads.video_w, heads.video_b, s);
+            defer _ = mlx.mlx_array_free(vout);
 
-        // The sampler integrates a flat ODE on the VIDEO schedule. Scaling the
-        // audio velocity by d(sigma_a)/d(sigma_v) makes that equal the audio
-        // stream's true ODE on its own schedule. Both are negated: the model
-        // predicts velocity, the sampler wants the denoise direction.
-        const negv = try scalarLike(-1.0, vout, s);
-        defer _ = mlx.mlx_array_free(negv);
-        const video = try mulA(vout, negv, s);
-        _ = mlx.mlx_array_free(vout);
+            // The sampler integrates a flat ODE on the VIDEO schedule. Scaling the
+            // audio velocity by d(sigma_a)/d(sigma_v) makes that equal the audio
+            // stream's true ODE on its own schedule. Both are negated: the model
+            // predicts velocity, the sampler wants the denoise direction.
+            const negv = try scalarLike(-1.0, vout, s);
+            defer _ = mlx.mlx_array_free(negv);
+            break :blk try mulA(vout, negv, s);
+        };
         errdefer _ = mlx.mlx_array_free(video);
-        if (aseg.end == aseg.start) return .{ .video = video, .audio = .{ .ctx = null } };
+        if (layout.streamRows(&.{ .audio_pin, .audio }) == 0) return .{ .video = video, .audio = .{ .ctx = null } };
 
-        const aout_raw = try self.finalHead(h, fmods[0], fmods[1], aseg, plan.timestepRow(aseg), heads.audio_w, heads.audio_b, s);
+        const aout_raw = try concatTargetStreamHead(self, h, fmods, layout, plan, &.{ .audio_pin, .audio }, heads.audio_w, heads.audio_b, s);
         defer _ = mlx.mlx_array_free(aout_raw);
         const nega = try scalarLike(@floatCast(-audio_slope), aout_raw, s);
         defer _ = mlx.mlx_array_free(nega);
@@ -2888,24 +3159,105 @@ pub const Model = struct {
         return .{ .video = video, .audio = audio };
     }
 
+    fn modRowForSegment(plan: *const TimestepPlan, seg: Segment) u32 {
+        for (plan.runs) |r| {
+            if (r.start == seg.start and r.end == seg.end) return r.mod_row / 3;
+        }
+        unreachable;
+    }
+
+    fn concatTargetStreamHead(
+        self: *const Model,
+        h: mlx.mlx_array,
+        fmods: [2]mlx.mlx_array,
+        layout: *const PackedLayout,
+        plan: *const TimestepPlan,
+        kinds: []const SegmentKind,
+        w: mlx.mlx_array,
+        b: mlx.mlx_array,
+        s: S,
+    ) !mlx.mlx_array {
+        var parts: std.ArrayList(mlx.mlx_array) = .empty;
+        defer {
+            for (parts.items) |p| _ = mlx.mlx_array_free(p);
+            parts.deinit(self.allocator);
+        }
+        for (layout.segments) |seg| {
+            var hit = false;
+            for (kinds) |k| {
+                if (seg.kind == k) {
+                    hit = true;
+                    break;
+                }
+            }
+            if (!hit) continue;
+            if (seg.kind == .video) {
+                if (layout.video_hold_tags) |tags| {
+                    const span = seg.end - seg.start;
+                    if (tags.len == span) {
+                        for (plan.runs) |r| {
+                            if (r.start < seg.start or r.end > seg.end) continue;
+                            const sub: Segment = .{ .start = r.start, .end = r.end, .kind = seg.kind, .grid = seg.grid };
+                            const head = try self.finalHead(h, fmods[0], fmods[1], sub, r.mod_row / 3, w, b, s);
+                            try parts.append(self.allocator, head);
+                        }
+                        continue;
+                    }
+                }
+            }
+            const head = try self.finalHead(h, fmods[0], fmods[1], seg, modRowForSegment(plan, seg), w, b, s);
+            try parts.append(self.allocator, head);
+        }
+        if (parts.items.len == 0) return error.NoStreamHead;
+        if (parts.items.len == 1) {
+            const only = parts.items[0];
+            parts.items.len = 0;
+            return only;
+        }
+        return concat(parts.items, 0, s);
+    }
+
     /// Every block over the rows in `h` (all of them, or one rank's run under a row split,
     /// whose attention then gathers the other rank's keys): `h` is replaced by the output.
-    pub fn runBlocks(self: *const Model, h: *mlx.mlx_array, t_emb: mlx.mlx_array, zero_mods: mlx.mlx_array, runs: []const ModRun, rope: RopeTables, layout: ?*const PackedLayout, attn_bcast: ?*AttnBroadcast, attn_refresh: bool, s: S) !void {
+    pub fn runBlocks(self: *Model, h: *mlx.mlx_array, t_emb: mlx.mlx_array, zero_mods: mlx.mlx_array, runs: []const ModRun, rope: RopeTables, layout: ?*const PackedLayout, attn_bcast: ?*AttnBroadcast, attn_refresh: bool, s: S) !void {
         const a = self.allocator;
         const cfg = self.cfg;
         // Each block ends in a gated add that the NEXT norm absorbs (`gateNormMod`), so a branch
         // output rides in `pend` until then.
         var pend: ?PendingGate = null;
         defer if (pend) |*p| p.deinit();
-        const row_mod = if (h3_glue.enabled()) try buildRowMod(a, @intCast(mlx.getShape(h.*)[0]), runs) else mlx.mlx_array{ .ctx = null };
+        var row_mod = if (h3_glue.enabled()) try buildRowMod(a, @intCast(mlx.getShape(h.*)[0]), runs) else mlx.mlx_array{ .ctx = null };
         defer if (row_mod.ctx != null) {
             _ = mlx.mlx_array_free(row_mod);
         };
         const eps_a = mlx.mlx_array_new_float(cfg.norm_eps);
         defer _ = mlx.mlx_array_free(eps_a);
-        const fused: ?FusedMod = if (row_mod.ctx != null) .{ .row_mod = row_mod, .eps = eps_a } else null;
+        var fused: ?FusedMod = if (row_mod.ctx != null) .{ .row_mod = row_mod, .eps = eps_a } else null;
+
+        var tr_state: tr_mod.State = .{};
+        defer tr_state.deinit();
+        const tr_on = self.tr_denoise != null and self.tr_plan != null and self.split == null and self.vsa == null;
+        const restore_bi = if (self.tr_denoise) |td| tr_mod.restoreBlockIndex(td.step, td.steps) else 0;
+        var runs_active: []const ModRun = runs;
+        var reduced_runs_owned: ?[]ModRun = null;
+        defer if (reduced_runs_owned) |rs| a.free(rs);
+        var active_rope = rope;
+        var paired_rope: ?RopeTables = null;
+        defer if (paired_rope) |*r| r.deinit();
 
         for (self.blocks, 0..) |*b, bi| {
+            if (tr_on and (bi == 4 or (tr_state.paired and bi == restore_bi))) {
+                const h_rows: u32 = @intCast(mlx.getShape(h.*)[0]);
+                const p_rows: u32 = if (pend) |p| @intCast(mlx.getShape(p.x)[0]) else 0;
+                log.info("[minimax-h3] token_reduction seam bi={d} h_rows={d} pend_rows={d}\n", .{ bi, h_rows, p_rows });
+            }
+            if (tr_on and tr_state.paired and bi == restore_bi) {
+                try restoreTokenDomain(h, &pend, &tr_state, self.tr_plan.?, runs, rope, &runs_active, &reduced_runs_owned, &row_mod, &fused, &paired_rope, &active_rope, a, s);
+            }
+            if (self.dit_streamer) |st| {
+                try st.acquire(@intCast(bi));
+                if (st.tensorsFor(@intCast(bi))) |slot| streamAttachBlock(b, slot);
+            }
             var mods: [6]mlx.mlx_array = undefined;
             var mods_owned = true;
             if (self.ablate == .adaln) {
@@ -2930,16 +3282,16 @@ pub const Model = struct {
             var at_owned = true;
             const cacheable = attn_bcast != null and self.ablate == .none;
             if (cacheable and !attn_refresh and attn_bcast.?.blocks[bi].ctx != null) {
-                try applyPending(h, &pend, runs, a, s);
+                try applyPending(h, &pend, runs_active, a, s);
                 at = attn_bcast.?.blocks[bi];
                 at_owned = false;
             } else {
-                const m1 = try gateNormMod(h, &pend, b.norm1, mods[0], mods[1], fused, runs, a, cfg.norm_eps, s);
+                const m1 = try gateNormMod(h, &pend, b.norm1, mods[0], mods[1], fused, runs_active, a, cfg.norm_eps, s);
                 defer _ = mlx.mlx_array_free(m1);
                 // A row split's attention reads gathered keys, so it stays dense.
                 const lay = if (self.split == null) layout else null;
                 const spec: ?*const h3_vsa.Plan = if (self.vsa != null and lay != null and self.ablate == .none) self.vsa.? else null;
-                at = if (self.ablate == .attn) try contig(m1, s) else try attnForward(&b.attn, m1, cfg, rope, self.ablate, spec, self.split, s);
+                at = if (self.ablate == .attn) try contig(m1, s) else try attnForward(&b.attn, m1, cfg, active_rope, self.ablate, spec, self.split, s);
                 if (cacheable) {
                     if (attn_bcast.?.blocks[bi].ctx != null) _ = mlx.mlx_array_free(attn_bcast.?.blocks[bi]);
                     attn_bcast.?.blocks[bi] = at;
@@ -2950,13 +3302,38 @@ pub const Model = struct {
                 _ = mlx.mlx_array_free(at);
             };
             pend = PendingGate.init(at, mods[2]);
-            const m2 = try gateNormMod(h, &pend, b.norm2, mods[3], mods[4], fused, runs, a, cfg.norm_eps, s);
+            const m2 = try gateNormMod(h, &pend, b.norm2, mods[3], mods[4], fused, runs_active, a, cfg.norm_eps, s);
             defer _ = mlx.mlx_array_free(m2);
             const mo = if (self.ablate == .mlp) try contig(m2, s) else try self.mlpMaybeAne(&b.mlp, m2, bi, s);
             defer _ = mlx.mlx_array_free(mo);
             pend = PendingGate.init(mo, mods[5]);
+            if (tr_on and bi == 3) {
+                try applyPending(h, &pend, runs_active, a, s);
+                const before: u32 = @intCast(mlx.getShape(h.*)[0]);
+                try tr_state.enterAfterBlock3(h, self.tr_plan.?, a, s);
+                const after: u32 = @intCast(mlx.getShape(h.*)[0]);
+                if (after < before) {
+                    log.info("[minimax-h3] token_reduction rows={d}->{d} bi={d}\n", .{ before, after, bi });
+                    reduced_runs_owned = try modRunsReduced(a, self.tr_plan.?, runs);
+                    runs_active = reduced_runs_owned.?;
+                    if (fused != null) {
+                        const next = try buildRowModReduced(a, self.tr_plan.?, runs);
+                        replaceOwnedRowMod(&row_mod, &fused, next);
+                    }
+                    const lay = layout orelse return error.TokenReductionShape;
+                    const next_rope = try buildReducedRope(a, lay.position_ids, self.inv_freq, self.tr_plan.?, mlx.mlx_array_dtype(rope.cos), s);
+                    if (paired_rope) |*r| r.deinit();
+                    paired_rope = next_rope;
+                    active_rope = paired_rope.?;
+                    try guardActiveMeta(after, row_mod, active_rope);
+                }
+            }
+            if (self.dit_streamer) |st| {
+                try mlx.check(mlx.mlx_array_eval(h.*));
+                st.release(@intCast(bi));
+            }
         }
-        try applyPending(h, &pend, runs, a, s);
+        try applyPending(h, &pend, runs_active, a, s);
     }
 
     fn finalHead(self: *const Model, h: mlx.mlx_array, shift: mlx.mlx_array, scale: mlx.mlx_array, seg: Segment, row: u32, w: mlx.mlx_array, b: mlx.mlx_array, s: S) !mlx.mlx_array {
@@ -3066,6 +3443,22 @@ pub const TextEncoder = struct {
     vision: ?mage_flow.VisionTower = null,
 
     pub fn load(allocator: std.mem.Allocator, w: *const Weights, cfg: TeConfig, dt: mlx.mlx_dtype, s: S) !TextEncoder {
+        var self = try loadEmbedOnly(allocator, w, cfg, dt, s);
+        // `loadEmbedOnly` disarms its own cleanup when it returns; from here this scope owns the
+        // embedding, and a layer that fails to load takes it (and every layer already built) with it.
+        errdefer _ = mlx.mlx_array_free(self.embed_table);
+        self.layers = try allocator.alloc(TeLayerW, cfg.layers);
+        errdefer allocator.free(self.layers);
+        var built: usize = 0;
+        errdefer for (self.layers[0..built]) |*l| l.deinit();
+        for (0..cfg.layers) |i| {
+            self.layers[i] = try loadLayer(allocator, w, @intCast(i), cfg, dt, s);
+            built = i + 1;
+        }
+        return self;
+    }
+
+    pub fn loadEmbedOnly(allocator: std.mem.Allocator, w: *const Weights, cfg: TeConfig, dt: mlx.mlx_dtype, s: S) !TextEncoder {
         var self: TextEncoder = undefined;
         self.allocator = allocator;
         self.cfg = cfg;
@@ -3075,39 +3468,35 @@ pub const TextEncoder = struct {
         defer _ = mlx.mlx_array_free(raw);
         self.embed_table = try astype(raw, dt, s);
         errdefer _ = mlx.mlx_array_free(self.embed_table);
-
-        self.layers = try allocator.alloc(TeLayerW, cfg.layers);
-        errdefer allocator.free(self.layers);
-        const a = allocator;
-        for (self.layers, 0..) |*layer, i| {
-            const p = try std.fmt.allocPrint(a, "model.layers.{d}", .{i});
-            defer a.free(p);
-            const names = .{ "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj" };
-            var lin: [7]MfLinear = undefined;
-            const in_dims = [7]c_int{ cfg.hidden, cfg.hidden, cfg.hidden, cfg.heads * cfg.head_dim, cfg.hidden, cfg.hidden, cfg.intermediate };
-            inline for (names, 0..) |nm, j| {
-                const full = try std.fmt.allocPrint(a, "{s}.{s}", .{ p, nm });
-                defer a.free(full);
-                lin[j] = try MfLinear.load(w, a, full, @intCast(in_dims[j]), dt, s);
-            }
-            // Norm weights stay f32: mlx_fast_rms_norm upcasts activations, and
-            // a bf16 norm weight reintroduces the late-layer outlier divergence
-            // mage_flow.zig documents.
-            layer.* = .{
-                .input_ln = try ownWeightAs(w, a, p, ".input_layernorm.weight", mlx.mlx_dtype.float32, s),
-                .post_ln = try ownWeightAs(w, a, p, ".post_attention_layernorm.weight", mlx.mlx_dtype.float32, s),
-                .qw = lin[0],
-                .kw = lin[1],
-                .vw = lin[2],
-                .ow = lin[3],
-                .q_norm = try ownWeightAs(w, a, p, ".self_attn.q_norm.weight", mlx.mlx_dtype.float32, s),
-                .k_norm = try ownWeightAs(w, a, p, ".self_attn.k_norm.weight", mlx.mlx_dtype.float32, s),
-                .gate_w = lin[4],
-                .up_w = lin[5],
-                .down_w = lin[6],
-            };
-        }
+        self.layers = &.{};
         return self;
+    }
+
+    pub fn loadLayer(allocator: std.mem.Allocator, w: *const Weights, i: u32, cfg: TeConfig, dt: mlx.mlx_dtype, s: S) !TeLayerW {
+        const a = allocator;
+        const p = try std.fmt.allocPrint(a, "model.layers.{d}", .{i});
+        defer a.free(p);
+        const names = .{ "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj" };
+        var lin: [7]MfLinear = undefined;
+        const in_dims = [7]c_int{ cfg.hidden, cfg.hidden, cfg.hidden, cfg.heads * cfg.head_dim, cfg.hidden, cfg.hidden, cfg.intermediate };
+        inline for (names, 0..) |nm, j| {
+            const full = try std.fmt.allocPrint(a, "{s}.{s}", .{ p, nm });
+            defer a.free(full);
+            lin[j] = try MfLinear.load(w, a, full, @intCast(in_dims[j]), dt, s);
+        }
+        return .{
+            .input_ln = try ownWeightAs(w, a, p, ".input_layernorm.weight", mlx.mlx_dtype.float32, s),
+            .post_ln = try ownWeightAs(w, a, p, ".post_attention_layernorm.weight", mlx.mlx_dtype.float32, s),
+            .qw = lin[0],
+            .kw = lin[1],
+            .vw = lin[2],
+            .ow = lin[3],
+            .q_norm = try ownWeightAs(w, a, p, ".self_attn.q_norm.weight", mlx.mlx_dtype.float32, s),
+            .k_norm = try ownWeightAs(w, a, p, ".self_attn.k_norm.weight", mlx.mlx_dtype.float32, s),
+            .gate_w = lin[4],
+            .up_w = lin[5],
+            .down_w = lin[6],
+        };
     }
 
     /// Load the Qwen3-VL vision tower out of the SAME weight map. Separate from
@@ -3168,6 +3557,11 @@ pub const TextEncoder = struct {
     ///   - the vision rows carry adaLN modality tag 0 in the DiT, widened over
     ///     the flanking delimiters.
     pub fn encodeItems(self: *const TextEncoder, allocator: std.mem.Allocator, items: []const PresentItem, s: S) !EncodedPrompt {
+        return self.encodeItemsOpt(allocator, items, null, s);
+    }
+
+  /// When `te_path` is set, each LM layer is loaded from that file for one forward only.
+    pub fn encodeItemsOpt(self: *const TextEncoder, allocator: std.mem.Allocator, items: []const PresentItem, te_path: ?[]const u8, s: S) !EncodedPrompt {
         const cfg = self.cfg;
         var n_vision: usize = 0;
         for (items) |it| if (it == .vision) {
@@ -3231,7 +3625,13 @@ pub const TextEncoder = struct {
         const flat = if (pieces.items.len == 1) try contig(pieces.items[0], s) else try concat(pieces.items, 0, s);
         defer _ = mlx.mlx_array_free(flat);
         var x = try reshape(flat, &[_]c_int{ 1, seq, cfg.hidden }, s);
-        errdefer _ = mlx.mlx_array_free(x);
+        // `forwardLmStack` OWNS its input for the whole call, success or failure: it frees whatever
+        // handle it holds when any layer fails. So this scope's cleanup is disarmed across the call
+        // and re-armed only once the stack hands a handle back.
+        var own_x = true;
+        errdefer if (own_x) {
+            _ = mlx.mlx_array_free(x);
+        };
 
         // 3. Positions: plain 1-D when text-only, interleaved mRoPE otherwise.
         const positions = try h3v.mropePositions(allocator, seq_u, spans.items);
@@ -3241,27 +3641,68 @@ pub const TextEncoder = struct {
         const mask = try causalMask(seq, self.dtype, s);
         defer _ = mlx.mlx_array_free(mask);
 
-        // 4. Layers, with the DeepStack taps folded in after the first three.
-        for (self.layers, 0..) |*layer, li| {
-            const nx = try self.layerForward(layer, x, mask, rope, seq, s);
-            _ = mlx.mlx_array_free(x);
-            x = nx;
-            if (li < 3 and spans.items.len > 0) {
-                const pad = try self.deepstackPadded(allocator, seq_u, spans.items, ds_blocks.items, li, s);
-                defer _ = mlx.mlx_array_free(pad);
-                const summed = try addA(x, pad, s);
-                _ = mlx.mlx_array_free(x);
-                x = summed;
-            }
-        }
+        own_x = false;
+        x = try self.forwardLmStack(allocator, te_path, x, mask, rope, seq, seq_u, spans.items, ds_blocks.items, s);
+        own_x = true;
         const out = try reshape(x, &[_]c_int{ seq, cfg.hidden }, s);
         _ = mlx.mlx_array_free(x);
+        own_x = false;
         errdefer _ = mlx.mlx_array_free(out);
         return .{
             .allocator = allocator,
             .hidden = out,
             .tags = try h3v.tokenTags(allocator, seq_u, spans.items),
         };
+    }
+
+    fn forwardLmStack(
+        self: *const TextEncoder,
+        allocator: std.mem.Allocator,
+        te_path: ?[]const u8,
+        x: mlx.mlx_array,
+        mask: mlx.mlx_array,
+        rope: RopeTables,
+        seq: c_int,
+        seq_u: u32,
+        spans: []const h3v.Span,
+        ds_blocks: []const [3]mlx.mlx_array,
+        s: S,
+    ) !mlx.mlx_array {
+        // Takes OWNERSHIP of `x` (and of every handle it produces along the way): the caller must not
+        // free the input after this call. Whatever `h` holds when a layer fails is freed exactly
+        // once, here — a failure after the first layer would otherwise free the caller's already
+        // released input again and leak the replacement.
+        var h = x;
+        errdefer _ = mlx.mlx_array_free(h);
+        for (0..self.cfg.layers) |li| {
+            const nx = if (te_path) |path| blk: {
+                te_stream_mod.setFilter(.{ .retain_layer = @intCast(li), .skip_vision = true });
+                defer te_stream_mod.setFilter(null);
+                var w = try model_mod.loadWeightsSingleFileOpt(allocator, path, .{ .skip = te_stream_mod.loadSkipKey });
+                defer w.deinit();
+                var layer = try loadLayer(allocator, &w, @intCast(li), self.cfg, self.dtype, s);
+                defer layer.deinit();
+                const y = try self.layerForward(&layer, h, mask, rope, seq, s);
+                // The layer graph still names this layer's weights. Eval before the
+                // next load so only one layer is live.
+                mlx.check(mlx.mlx_array_eval(y)) catch |e| {
+                    _ = mlx.mlx_array_free(y);
+                    return e;
+                };
+                break :blk y;
+            } else try self.layerForward(&self.layers[li], h, mask, rope, seq, s);
+            _ = mlx.mlx_array_free(h);
+            h = nx;
+            if (li < 3 and spans.len > 0) {
+                const pad = try self.deepstackPadded(allocator, seq_u, spans, ds_blocks, li, s);
+                defer _ = mlx.mlx_array_free(pad);
+                const summed = try addA(h, pad, s);
+                _ = mlx.mlx_array_free(h);
+                h = summed;
+                if (te_path != null) try mlx.check(mlx.mlx_array_eval(h));
+            }
+        }
+        return h;
     }
 
     fn embedIds(self: *const TextEncoder, ids: []const i32, s: S) !mlx.mlx_array {
@@ -3435,6 +3876,405 @@ pub fn audioRowsToLatent(rows: mlx.mlx_array, audio_t: u32, s: S) !mlx.mlx_array
     return reshape(apc, &[_]c_int{ 1, c, 2, t }, s);
 }
 
+fn sliceLatentTRange(x: mlx.mlx_array, lo: c_int, hi: c_int, s: S) !mlx.mlx_array {
+    const shp = mlx.getShape(x);
+    const start = [_]c_int{ 0, 0, lo, 0, 0 };
+    const stop = [_]c_int{ shp[0], shp[1], hi, shp[3], shp[4] };
+    const step = [_]c_int{ 1, 1, 1, 1, 1 };
+    var o = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(o);
+    try mlx.check(mlx.mlx_slice(&o, x, &start, 5, &stop, 5, &step, 5, s));
+    return contig(o, s);
+}
+
+fn sliceAudioLatentT(z: mlx.mlx_array, lo: c_int, hi: c_int, s: S) !mlx.mlx_array {
+    const shp = mlx.getShape(z);
+    const start = [_]c_int{ 0, 0, 0, lo };
+    const stop = [_]c_int{ shp[0], shp[1], shp[2], hi };
+    const step = [_]c_int{ 1, 1, 1, 1 };
+    var o = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(o);
+    try mlx.check(mlx.mlx_slice(&o, z, &start, 4, &stop, 4, &step, 4, s));
+    return contig(o, s);
+}
+
+fn prependPinnedRows(dst: mlx.mlx_array, pin_rows: mlx.mlx_array, pin_n: c_int, s: S) !mlx.mlx_array {
+    const tail = try sliceRows(dst, pin_n, @intCast(mlx.getShape(dst)[0]), s);
+    defer _ = mlx.mlx_array_free(tail);
+    const out = try concat(&[_]mlx.mlx_array{ pin_rows, tail }, 0, s);
+    _ = mlx.mlx_array_free(dst);
+    return out;
+}
+
+fn appendPinnedRows(dst: mlx.mlx_array, pin_rows: mlx.mlx_array, pin_n: c_int, s: S) !mlx.mlx_array {
+    const total: c_int = @intCast(mlx.getShape(dst)[0]);
+    const head = try sliceRows(dst, 0, total - pin_n, s);
+    defer _ = mlx.mlx_array_free(head);
+    const out = try concat(&[_]mlx.mlx_array{ head, pin_rows }, 0, s);
+    _ = mlx.mlx_array_free(dst);
+    return out;
+}
+
+fn blendOnePinRow(pin: mlx.mlx_array, noise: mlx.mlx_array, row: c_int, scale: f32, s: S) !mlx.mlx_array {
+    const prow = try sliceRows(pin, row, row + 1, s);
+    defer _ = mlx.mlx_array_free(prow);
+    const nrow = try sliceRows(noise, row, row + 1, s);
+    defer _ = mlx.mlx_array_free(nrow);
+    if (scale <= 0) {
+        return contig(prow, s);
+    } else if (scale >= 1) {
+        return contig(nrow, s);
+    }
+    const one_s = try scalarLike(1.0, prow, s);
+    defer _ = mlx.mlx_array_free(one_s);
+    const sc = try scalarLike(scale, prow, s);
+    defer _ = mlx.mlx_array_free(sc);
+    const inv = try subA(one_s, sc, s);
+    defer _ = mlx.mlx_array_free(inv);
+    const a = try mulA(prow, inv, s);
+    defer _ = mlx.mlx_array_free(a);
+    const b = try mulA(nrow, sc, s);
+    defer _ = mlx.mlx_array_free(b);
+    return addA(a, b, s);
+}
+
+/// Video pins group `rows_per_t` patch rows per latent frame; audio is channel-major `[L 0..T)(R 0..T)`.
+const PinNoiseLayout = enum { video_spatial, audio_packed };
+
+fn blendPinRowsWithNoise(
+    allocator: std.mem.Allocator,
+    pin: mlx.mlx_array,
+    noise: mlx.mlx_array,
+    side: PinSide,
+    span_t: u32,
+    rows_per_t: u32,
+    layout: PinNoiseLayout,
+    amount: f32,
+    s: S,
+) !mlx.mlx_array {
+    if (amount <= 0) return contig(pin, s);
+    std.debug.assert(span_t > 0);
+    const row_n: u32 = @intCast(mlx.getShape(pin)[0]);
+    std.debug.assert(row_n == span_t * rows_per_t);
+    if (layout == .audio_packed) {
+        std.debug.assert(rows_per_t == 2 and row_n == span_t * 2);
+        var parts = try allocator.alloc(mlx.mlx_array, row_n);
+        defer allocator.free(parts);
+        var n: usize = 0;
+        for (0..2) |ch| {
+            for (0..span_t) |ti| {
+                const scale = pinNoiseScale(side, @intCast(ti), span_t, amount);
+                const row: c_int = @intCast(ch * span_t + ti);
+                parts[n] = try blendOnePinRow(pin, noise, row, scale, s);
+                n += 1;
+            }
+        }
+        const out = try concat(parts[0..n], 0, s);
+        _ = mlx.mlx_array_free(pin);
+        return out;
+    }
+    var parts = try allocator.alloc(mlx.mlx_array, span_t);
+    defer allocator.free(parts);
+    var n: usize = 0;
+    for (0..span_t) |ti| {
+        const scale = pinNoiseScale(side, @intCast(ti), span_t, amount);
+        const row0: c_int = @intCast(ti * rows_per_t);
+        const row1: c_int = row0 + @as(c_int, @intCast(rows_per_t));
+        const prow = try sliceRows(pin, row0, row1, s);
+        defer _ = mlx.mlx_array_free(prow);
+        const nrow = try sliceRows(noise, row0, row1, s);
+        defer _ = mlx.mlx_array_free(nrow);
+        if (scale <= 0) {
+            parts[n] = try contig(prow, s);
+        } else if (scale >= 1) {
+            parts[n] = try contig(nrow, s);
+        } else {
+            const one_s = try scalarLike(1.0, prow, s);
+            defer _ = mlx.mlx_array_free(one_s);
+            const sc = try scalarLike(scale, prow, s);
+            defer _ = mlx.mlx_array_free(sc);
+            const inv = try subA(one_s, sc, s);
+            defer _ = mlx.mlx_array_free(inv);
+            const a = try mulA(prow, inv, s);
+            defer _ = mlx.mlx_array_free(a);
+            const b = try mulA(nrow, sc, s);
+            defer _ = mlx.mlx_array_free(b);
+            parts[n] = try addA(a, b, s);
+        }
+        n += 1;
+    }
+    const out = try concat(parts[0..n], 0, s);
+    _ = mlx.mlx_array_free(pin);
+    return out;
+}
+
+/// Rows fed to unpatchify / sidecar write; pin rows drop when their output flag is false.
+pub fn videoRowsForDecode(
+    video_x: mlx.mlx_array,
+    pin_v_prefix_row_n: c_int,
+    pin_v_suffix_row_n: c_int,
+    prefix_output: bool,
+    suffix_output: bool,
+    s: S,
+) !mlx.mlx_array {
+    const total: c_int = @intCast(mlx.getShape(video_x)[0]);
+    const lo: c_int = if (prefix_output) 0 else pin_v_prefix_row_n;
+    const hi: c_int = if (suffix_output) total else total - pin_v_suffix_row_n;
+    if (lo == 0 and hi == total) return video_x;
+    const sl = try sliceRows(video_x, lo, hi, s);
+    defer _ = mlx.mlx_array_free(sl);
+    return contig(sl, s);
+}
+
+/// Packed-layout audio rows for decode, dropping pin spans when output flags demand it.
+pub fn packedAudioRowsForDecode(
+    rows: mlx.mlx_array,
+    pin_a_prefix_t: u32,
+    pin_a_suffix_t: u32,
+    audio_t: u32,
+    prefix_output: bool,
+    suffix_output: bool,
+    s: S,
+) !mlx.mlx_array {
+    if (prefix_output and suffix_output) return rows;
+    const total: c_int = @intCast(mlx.getShape(rows)[0]);
+    var lo: c_int = 0;
+    var hi: c_int = total;
+    if (!prefix_output and pin_a_prefix_t > 0) lo += @intCast(pin_a_prefix_t * 2);
+    if (!suffix_output and pin_a_suffix_t > 0) hi -= @intCast(pin_a_suffix_t * 2);
+    std.debug.assert(lo < hi);
+    _ = audio_t;
+    const sl = try sliceRows(rows, lo, hi, s);
+    defer _ = mlx.mlx_array_free(sl);
+    const out = try contig(sl, s);
+    _ = mlx.mlx_array_free(rows);
+    return out;
+}
+
+fn restorePinnedLatentStep(
+    vx: mlx.mlx_array,
+    ax: mlx.mlx_array,
+    step: u32,
+    vpre: ?mlx.mlx_array,
+    vsuf: ?mlx.mlx_array,
+    vpre_n: c_int,
+    vsuf_n: c_int,
+    apre: ?mlx.mlx_array,
+    asuf: ?mlx.mlx_array,
+    apre_t: u32,
+    asuf_t: u32,
+    audio_t: u32,
+    prefix_from_step: u32,
+    suffix_from_step: u32,
+    ss: S,
+) !struct { mlx.mlx_array, mlx.mlx_array } {
+    const lock_pre = step >= prefix_from_step;
+    const lock_suf = step >= suffix_from_step;
+    var v = vx;
+    if (lock_pre and vpre != null and vpre_n > 0) v = try prependPinnedRows(v, vpre.?, vpre_n, ss);
+    if (lock_suf and vsuf != null and vsuf_n > 0) v = try appendPinnedRows(v, vsuf.?, vsuf_n, ss);
+    var a = ax;
+    if (apre_t > 0 or asuf_t > 0) {
+        a = try restorePackedAudioPins(a, apre, apre_t, asuf, asuf_t, audio_t, lock_pre, lock_suf, ss);
+    }
+    return .{ v, a };
+}
+
+/// Noise is channel-major `[L 0..T)(R 0..T)`. Packed layout is
+/// `[pin head | free | pin tail]` with stereo rows channel-major inside each
+/// span: `[L pre)(R pre)(L mid)(R mid)(L suf)(R suf)`.
+fn spliceAudioPinLayout(
+    noise: mlx.mlx_array,
+    pin_pre_rows: ?mlx.mlx_array,
+    pin_pre_t: u32,
+    pin_suf_rows: ?mlx.mlx_array,
+    pin_suf_t: u32,
+    audio_t: u32,
+    s: S,
+) !mlx.mlx_array {
+    const pre: c_int = @intCast(pin_pre_t);
+    const mid: c_int = @intCast(audio_t - pin_pre_t - pin_suf_t);
+    const full: c_int = @intCast(audio_t);
+    var parts: [6]mlx.mlx_array = undefined;
+    var n: usize = 0;
+    if (pin_pre_t > 0) {
+        parts[n] = if (pin_pre_rows) |pr|
+            pr
+        else
+            try audioPinNoiseRowsFromChannelMajor(noise, pin_pre_t, audio_t, s);
+        n += 1;
+    }
+    if (mid > 0) {
+        parts[n] = try sliceRows(noise, pre, pre + mid, s);
+        n += 1;
+        parts[n] = try sliceRows(noise, full + pre, full + pre + mid, s);
+        n += 1;
+    }
+    if (pin_suf_t > 0) {
+        parts[n] = if (pin_suf_rows) |sr|
+            sr
+        else
+            try audioPinSuffixNoiseRowsFromChannelMajor(noise, pin_suf_t, audio_t, s);
+        n += 1;
+    }
+    const out = try concat(parts[0..n], 0, s);
+    _ = mlx.mlx_array_free(noise);
+    return out;
+}
+
+/// Packed pin rows from channel-major noise (late lock before `from_step`).
+fn audioPinNoiseRowsFromChannelMajor(noise: mlx.mlx_array, pin_t: u32, audio_t: u32, s: S) !mlx.mlx_array {
+    const pre: c_int = @intCast(pin_t);
+    const full: c_int = @intCast(audio_t);
+    const l = try sliceRows(noise, 0, pre, s);
+    defer _ = mlx.mlx_array_free(l);
+    const r = try sliceRows(noise, full, full + pre, s);
+    defer _ = mlx.mlx_array_free(r);
+    return concat(&[_]mlx.mlx_array{ l, r }, 0, s);
+}
+
+fn audioPinSuffixNoiseRowsFromChannelMajor(noise: mlx.mlx_array, pin_t: u32, audio_t: u32, s: S) !mlx.mlx_array {
+    const full: c_int = @intCast(audio_t);
+    const lo: c_int = full - @as(c_int, @intCast(pin_t));
+    const l = try sliceRows(noise, lo, full, s);
+    defer _ = mlx.mlx_array_free(l);
+    const r = try sliceRows(noise, full + lo, full + full, s);
+    defer _ = mlx.mlx_array_free(r);
+    return concat(&[_]mlx.mlx_array{ l, r }, 0, s);
+}
+
+/// Re-inject fixed pin rows into a packed-layout audio stream after Euler.
+fn restorePackedAudioPins(
+    rows: mlx.mlx_array,
+    pin_pre_rows: ?mlx.mlx_array,
+    pin_pre_t: u32,
+    pin_suf_rows: ?mlx.mlx_array,
+    pin_suf_t: u32,
+    audio_t: u32,
+    lock_pre: bool,
+    lock_suf: bool,
+    s: S,
+) !mlx.mlx_array {
+    const pre: c_int = @intCast(pin_pre_t);
+    const mid: c_int = @intCast(audio_t - pin_pre_t - pin_suf_t);
+    var parts: [5]mlx.mlx_array = undefined;
+    var n: usize = 0;
+    if (pin_pre_t > 0) {
+        if (lock_pre and pin_pre_rows != null) {
+            parts[n] = pin_pre_rows.?;
+        } else {
+            parts[n] = try sliceRows(rows, 0, pre * 2, s);
+        }
+        n += 1;
+    }
+    if (mid > 0) {
+        const base: c_int = pre * 2;
+        parts[n] = try sliceRows(rows, base, base + mid, s);
+        n += 1;
+        parts[n] = try sliceRows(rows, base + mid, base + mid * 2, s);
+        n += 1;
+    }
+    if (pin_suf_t > 0) {
+        if (lock_suf and pin_suf_rows != null) {
+            parts[n] = pin_suf_rows.?;
+        } else {
+            const tail: c_int = (pre + mid) * 2;
+            parts[n] = try sliceRows(rows, tail, tail + @as(c_int, @intCast(pin_suf_t * 2)), s);
+        }
+        n += 1;
+    }
+    const out = try concat(parts[0..n], 0, s);
+    _ = mlx.mlx_array_free(rows);
+    return out;
+}
+
+/// Copy held audio-latent spans from the init rows back into a packed stream.
+pub fn restoreAudioHoldRanges(
+    rows: mlx.mlx_array,
+    init_rows: mlx.mlx_array,
+    holds: []const AudioHoldRange,
+    audio_t: u32,
+    s: S,
+) !mlx.mlx_array {
+    if (holds.len == 0) return rows;
+    const t: c_int = @intCast(audio_t);
+    var cur = rows;
+    for (holds) |h| {
+        const span = audioHoldLatentTRange(h.start, h.end);
+        if (span.lo >= span.hi or span.hi > audio_t) return error.AudioHoldRangeEmpty;
+        const lo: c_int = @intCast(span.lo);
+        const hi: c_int = @intCast(span.hi);
+        const l_hold = try sliceRows(init_rows, lo, hi, s);
+        const r_hold = try sliceRows(init_rows, t + lo, t + hi, s);
+        var lp: [3]mlx.mlx_array = undefined;
+        var ln: usize = 0;
+        if (lo > 0) lp[ln] = try sliceRows(cur, 0, lo, s);
+        if (lo > 0) ln += 1;
+        lp[ln] = l_hold;
+        ln += 1;
+        if (hi < t) lp[ln] = try sliceRows(cur, hi, t, s);
+        if (hi < t) ln += 1;
+        var rp: [3]mlx.mlx_array = undefined;
+        var rn: usize = 0;
+        if (lo > 0) rp[rn] = try sliceRows(cur, t, t + lo, s);
+        if (lo > 0) rn += 1;
+        rp[rn] = r_hold;
+        rn += 1;
+        if (hi < t) rp[rn] = try sliceRows(cur, t + hi, t + t, s);
+        if (hi < t) rn += 1;
+        const l_ch = try concat(lp[0..ln], 0, s);
+        defer _ = mlx.mlx_array_free(l_ch);
+        const r_ch = try concat(rp[0..rn], 0, s);
+        defer _ = mlx.mlx_array_free(r_ch);
+        const merged = try concat(&[_]mlx.mlx_array{ l_ch, r_ch }, 0, s);
+        _ = mlx.mlx_array_free(cur);
+        cur = merged;
+    }
+    return cur;
+}
+
+/// Inverse of `spliceAudioPinLayout` for `audioRowsToLatent`. `rows` is freed.
+fn audioLayoutToChannelMajor(rows: mlx.mlx_array, audio_t: u32, pin_pre_t: u32, pin_suf_t: u32, s: S) !mlx.mlx_array {
+    const pre: c_int = @intCast(pin_pre_t);
+    const suf: c_int = @intCast(pin_suf_t);
+    const mid: c_int = @intCast(audio_t - pin_pre_t - pin_suf_t);
+    var row: c_int = 0;
+    var l_parts: [3]mlx.mlx_array = undefined;
+    var r_parts: [3]mlx.mlx_array = undefined;
+    var ln: usize = 0;
+    var rn: usize = 0;
+    if (pre > 0) {
+        l_parts[ln] = try sliceRows(rows, row, row + pre, s);
+        ln += 1;
+        row += pre;
+        r_parts[rn] = try sliceRows(rows, row, row + pre, s);
+        rn += 1;
+        row += pre;
+    }
+    if (mid > 0) {
+        l_parts[ln] = try sliceRows(rows, row, row + mid, s);
+        ln += 1;
+        row += mid;
+        r_parts[rn] = try sliceRows(rows, row, row + mid, s);
+        rn += 1;
+        row += mid;
+    }
+    if (suf > 0) {
+        l_parts[ln] = try sliceRows(rows, row, row + suf, s);
+        ln += 1;
+        row += suf;
+        r_parts[rn] = try sliceRows(rows, row, row + suf, s);
+        rn += 1;
+    }
+    const left = try concat(l_parts[0..ln], 0, s);
+    defer _ = mlx.mlx_array_free(left);
+    const right = try concat(r_parts[0..rn], 0, s);
+    defer _ = mlx.mlx_array_free(right);
+    const out = try concat(&[_]mlx.mlx_array{ left, right }, 0, s);
+    _ = mlx.mlx_array_free(rows);
+    return out;
+}
+
 /// A still image duplicated into the 2-frame temporal patch: `[1,3,1,H,W]` (the
 /// keyframe shape) or `[3,H,W]` -> `[2,3,H,W]`.
 pub fn stillAsFramePair(img: mlx.mlx_array, s: S) !mlx.mlx_array {
@@ -3495,6 +4335,126 @@ pub fn sigmaSchedule(allocator: std.mem.Allocator, steps: u32, shift: f64) ![]f6
         out[i] = timeShiftSigma(base, 1.0, shift);
     }
     return out;
+}
+
+/// `(1-σ)·z + σ·noise` on the video clock (Comfy SamplerCustomAdvanced start).
+pub fn mixInit(z: mlx.mlx_array, noise: mlx.mlx_array, sigma: f64, s: S) !mlx.mlx_array {
+    const keep = try scalarLike(@floatCast(1.0 - sigma), z, s);
+    defer _ = mlx.mlx_array_free(keep);
+    const mix = try scalarLike(@floatCast(sigma), z, s);
+    defer _ = mlx.mlx_array_free(mix);
+    const a = try mulA(z, keep, s);
+    defer _ = mlx.mlx_array_free(a);
+    const b = try mulA(noise, mix, s);
+    defer _ = mlx.mlx_array_free(b);
+    return addA(a, b, s);
+}
+
+/// Named refusal for an explicit refine sigma list (`null` = ok). Values are
+/// already on the VIDEO shifted clock (Comfy ManualSigmas + MiniMaxH3SigmaShift).
+pub fn refineSigmasError(sigmas: []const f64) ?[]const u8 {
+    if (sigmas.len < 2) return "refine_sigmas needs at least two values ending at 0";
+    if (@abs(sigmas[sigmas.len - 1]) > 1e-6) return "refine_sigmas must end at 0";
+    for (sigmas, 0..) |v, i| {
+        if (!std.math.isFinite(v) or v < 0 or v > 1.0 + 1e-6) return "refine_sigmas values must be in [0, 1]";
+        if (i + 1 < sigmas.len and v <= sigmas[i + 1]) return "refine_sigmas must be strictly descending";
+    }
+    return null;
+}
+
+/// Map `refine_start_sigma` onto `sigmaSchedule(steps, shift)`: rescale so σ₀ is the start.
+pub fn refineScheduleFromStart(allocator: std.mem.Allocator, start: f64, steps: u32, shift: f64) ![]f64 {
+    const sched = try sigmaSchedule(allocator, steps, shift);
+    errdefer allocator.free(sched);
+    if (start <= 0 or start > 1.0) return error.BadRefineStart;
+    const s0 = sched[0];
+    if (s0 == 0) return error.BadRefineStart;
+    for (sched) |*v| v.* = v.* * (start / s0);
+    sched[sched.len - 1] = 0;
+    return sched;
+}
+
+/// A pin sidecar on a refine window sits on the window's grid and holds the pinned span (`null` = ok): a
+/// draft-size prefix beside a target-size init is the windowed client's likely slip.
+pub fn refinePinGeometryError(comptime field: []const u8, v_h: u32, v_w: u32, v_t: u32, a_t: u32, pin_frames: u32, width: u32, height: u32) ?[]const u8 {
+    if (v_h != height / VAE_SPATIAL or v_w != width / VAE_SPATIAL)
+        return "'" ++ field ++ "' canvas must match the refine canvas (latent H×W × 16 = width×height)";
+    if (v_t < overlapVideoLatentT(pin_frames) or a_t < overlapAudioLatentT(pin_frames))
+        return "'" ++ field ++ "' holds fewer latent frames than its pin needs";
+    return null;
+}
+
+/// Video `[1,24,T,H,W]` / audio `[1,32,2,Ta]` vs the request canvas (`null` = ok).
+pub fn refineInitGeometryError(v_n: usize, v_c: u32, v_t: u32, v_h: u32, v_w: u32, a_t: u32, width: u32, height: u32, frames: u32) ?[]const u8 {
+    if (v_n != 5 or v_c != 24) return "'latent_init_path' video_latent must be [1, 24, T, H, W]";
+    const want_h = height / VAE_SPATIAL;
+    const want_w = width / VAE_SPATIAL;
+    if (v_h != want_h or v_w != want_w)
+        return "'latent_init_path' canvas must match the sidecar (latent H×W × 16 = width×height)";
+    const shape = temporalShape(frames);
+    if (v_t != shape.latent_t) return "'latent_init_path' frame count must match num_frames";
+    if (a_t != shape.audio_t) return "'latent_init_path' audio latent length must match num_frames";
+    return null;
+}
+
+/// `"refine": false`: upscale the init sidecar to `latent_out` and stop (`null` = ok). Nothing a DiT would read rides it.
+pub fn upscaleOnlyRequestError(has_init: bool, has_upscale: bool, has_out: bool, has_schedule: bool, has_conditions: bool) ?[]const u8 {
+    if (!has_init) return "refine:false (upscale only) needs latent_init_path";
+    if (!has_upscale) return "refine:false (upscale only) needs latent_upscale";
+    if (!has_out) return "refine:false (upscale only) needs latent_out";
+    if (has_schedule) return "refine:false (upscale only) takes no refine_sigmas, refine_start_sigma or refine_audio";
+    if (has_conditions) return "refine:false (upscale only) takes no pins, references, keyframes or chain_windows";
+    return null;
+}
+
+/// `ref_pins_ok` = a hybrid FL2VA+REF2VA pack: references ride a refine there as they ride pins.
+pub fn refineRequestError(has_init: bool, has_upscale: bool, supports_fl2va: bool, chain_windows: u32, has_refs: bool, ref_pins_ok: bool, pdd: bool, two_time: bool) ?[]const u8 {
+    if (!has_init and !has_upscale) return null;
+    if (!has_init) return "latent_upscale requires latent_init_path";
+    if (!supports_fl2va) return "latent refine is FL2VA only — load an FL2VA checkpoint";
+    if (chain_windows > 1) return "latent refine does not support chain_windows > 1";
+    if (has_refs and !ref_pins_ok) return "latent refine with references requires an FL2VA+REF2VA hybrid pack";
+    if (pdd) return "latent refine is not a PDD student schedule — omit refine on this pack";
+    if (two_time) return "latent refine is not a two-time pack's trained step grid — omit refine on this pack";
+    return null;
+}
+
+/// Re-voice: init sidecar with video held and a fixed audio schedule (`null` = ok).
+pub fn audioOnlyRequestError(
+    audio_only: bool,
+    has_init: bool,
+    chain_windows: u32,
+    latent_prefix_frames: u32,
+    latent_suffix_frames: u32,
+    has_refine_schedule: bool,
+    holds: []const AudioHoldRange,
+    audio_latent_t: u32,
+) ?[]const u8 {
+    if (!audio_only) return null;
+    if (!has_init) return "audio_only requires latent_init_path";
+    if (chain_windows > 1) return "audio_only does not support chain_windows > 1";
+    if (latent_prefix_frames > 0 or latent_suffix_frames > 0)
+        return "audio_only does not support latent_prefix_frames or latent_suffix_frames — use audio_hold for held audio tails";
+    if (has_refine_schedule)
+        return "audio_only takes a fixed 9-point audio schedule — omit refine_sigmas, refine_start_sigma and refine_audio";
+    for (holds) |h| {
+        if (h.start > h.end) return "audio_hold ranges need start <= end (inclusive audio latent T indices)";
+        if (h.end >= audio_latent_t)
+            return "audio_hold range extends past the init's audio_latent T — indices are inclusive latent-frame slots 0..T-1";
+        const span = audioHoldLatentTRange(h.start, h.end);
+        if (span.lo >= span.hi) return "audio_hold range is empty after conversion";
+    }
+    return null;
+}
+
+/// Nine diffusion steps on the audio shift → ten sigmas ending at 0 (caller owns).
+pub fn audioOnlySigmas(allocator: std.mem.Allocator) ![]f64 {
+    return sigmaSchedule(allocator, AUDIO_ONLY_STEPS, SIGMA_SHIFT_AUDIO);
+}
+
+/// Inclusive audio-latent T indices in the request → half-open row slice bounds.
+pub fn audioHoldLatentTRange(start_t: u32, end_inclusive: u32) struct { lo: u32, hi: u32 } {
+    return .{ .lo = start_t, .hi = end_inclusive + 1 };
 }
 
 /// A FastH3 PDD student (FastVideo `fastvideo/layers/pdd.py`): its output heads
@@ -3658,11 +4618,14 @@ pub const RefMedia = struct {
     vision: ?mlx.mlx_array = null,
     /// 32 kHz stereo `[2, L]`: a standalone audio, or a video's soundtrack.
     waveform: ?mlx.mlx_array = null,
+    /// RefMod visual `[1, 24, T, H, W]` or audio `[1, 32, 2, T]`; skips live encode.
+    latent: ?mlx.mlx_array = null,
 
     pub fn deinit(self: *RefMedia) void {
         if (self.pixels) |x| _ = mlx.mlx_array_free(x);
         if (self.vision) |x| _ = mlx.mlx_array_free(x);
         if (self.waveform) |x| _ = mlx.mlx_array_free(x);
+        if (self.latent) |x| _ = mlx.mlx_array_free(x);
         self.* = undefined;
     }
 };
@@ -3706,6 +4669,14 @@ pub const GenRequest = struct {
     /// weights per generation and keeps nothing resident between requests.
     lora_paths: []const []const u8 = &.{},
     lora_scales: []const f32 = &.{},
+    /// Stream DiT block quants from SSD (Phosphene-style slot pool).
+    dit_streaming: bool = false,
+    /// Return admission JSON only; load no weights.
+    admission_only: bool = false,
+    /// Horizontal token pairing after block 3 (helmstudio / h3c contract).
+    token_reduction: bool = false,
+    /// Active DiT blocks (`geometry.activeDitBlocks`); null = all (layers branch).
+    layers: ?u32 = null,
     /// Chained-window long clips: N back-to-back `frames`-frame windows, each
     /// conditioned on its predecessor's last decoded frame through the
     /// ordinary fl2va path. `frames` is the PER-WINDOW count; the clip
@@ -3716,6 +4687,44 @@ pub const GenRequest = struct {
     /// size regardless of clip length. FL2VA only (a reference has no
     /// keyframe row to chain through).
     chain_windows: u32 = 1,
+    /// FL2VA latent-tail chaining: source-frame overlap held inside the next
+    /// window's `video_x` / `audio_x` (0 = off). Legal values: 5, 22, 39, 56.
+    latent_prefix_frames: u32 = 0,
+    /// Previous window's video/audio latent tail (chain internal; window 0 only).
+    chain_prefix_video_latent: ?mlx.mlx_array = null,
+    chain_prefix_audio_latent: ?mlx.mlx_array = null,
+    /// FL2VA latent-head pin for prepend / bridge: source-frame overlap held
+    /// at the END of the window (0 = off). Legal values: 5, 22, 39, 56.
+    latent_suffix_frames: u32 = 0,
+    /// Arrival clip's video/audio latent head (HTTP `latent_suffix_path`).
+    chain_suffix_video_latent: ?mlx.mlx_array = null,
+    chain_suffix_audio_latent: ?mlx.mlx_array = null,
+    /// Pin locks only from this denoise step (0 = every step; FL2VA prefix pin).
+    latent_prefix_from_step: u32 = 0,
+    /// Pin locks only from this denoise step (0 = every step; FL2VA suffix pin).
+    latent_suffix_from_step: u32 = 0,
+    /// When false, prefix pin rows condition the forward but are cut from decode and `latent_out`.
+    latent_prefix_output: bool = true,
+    /// When false, suffix pin rows condition the forward but are cut from decode and `latent_out`.
+    latent_suffix_output: bool = true,
+    /// Noise mixed into pinned init, fading to 0 at the inner edge (0 = exact pin).
+    latent_pin_noise: f32 = 0,
+    /// `latent_out` sidecar to start from. Video is mixed with noise at σ₀;
+    /// audio is carried (conditioning timestep) unless `refine_audio`.
+    init_video_latent: ?mlx.mlx_array = null,
+    init_audio_latent: ?mlx.mlx_array = null,
+    /// `[T_lat, H/32, W/32]` on the row grid; 1 = redraw, 0 = hold from init.
+    edit_mask: ?mlx.mlx_array = null,
+    mask_hold: MaskHold = .noisy,
+    /// Explicit descending video-clock sigmas ending at 0 (already shifted).
+    refine_sigmas: ?[]const f64 = null,
+    /// Re-noise the init audio latent too (default: carry it clean).
+    refine_audio: bool = false,
+    /// Re-voice: hold every video row from the init; denoise audio on `audioOnlySigmas`.
+    audio_only: bool = false,
+    audio_holds: []const AudioHoldRange = &.{},
+    /// Logged when `steps` in the body disagreed with `AUDIO_ONLY_STEPS` (snapped).
+    audio_only_steps_snap_from: ?u32 = null,
     /// fl2va keyframes (0-2: first and/or last), conditioned through their VAE
     /// latents as cond rows.
     ///
@@ -3901,6 +4910,8 @@ pub const GenResult = struct {
     pixels: mlx.mlx_array,
     /// Final audio latent [1, 32, 2, audio_t], still in latent space.
     audio_latent: mlx.mlx_array,
+    /// Video latent [1, 24, latent_t, H, W] after sampling (for chain tail / latent_out).
+    video_latent: ?mlx.mlx_array = null,
     /// Decoded stereo waveform [2, L] at 32 kHz, when an audio VAE was given.
     audio: ?mlx.mlx_array = null,
     frame_count: u32,
@@ -3910,6 +4921,7 @@ pub const GenResult = struct {
     pub fn deinit(self: *GenResult) void {
         _ = mlx.mlx_array_free(self.pixels);
         _ = mlx.mlx_array_free(self.audio_latent);
+        if (self.video_latent) |v| _ = mlx.mlx_array_free(v);
         if (self.audio) |a| _ = mlx.mlx_array_free(a);
     }
 };
@@ -3975,7 +4987,7 @@ pub fn unpatchifyVideoRows(video_x: mlx.mlx_array, latent_t: u32, lat_h: u32, la
     return reshape(vpc, &[_]c_int{ 1, c24, @intCast(latent_t), @intCast(lat_h), @intCast(lat_w) }, s);
 }
 
-fn copyArrayF32(allocator: std.mem.Allocator, x: mlx.mlx_array, s: S) ![]f32 {
+pub fn copyArrayF32(allocator: std.mem.Allocator, x: mlx.mlx_array, s: S) ![]f32 {
     const f = try astype(x, mlx.mlx_dtype.float32, s);
     defer _ = mlx.mlx_array_free(f);
     const c = try contig(f, s);
@@ -4074,6 +5086,646 @@ fn renderH3Preview(
     }, false);
 }
 
+/// Unique frames a chained clip delivers. `overlap` is source frames dropped at
+/// each seam (0/1 = pixel keyframe chain; larger = latent-prefix overlap).
+pub fn chainDeliveredFrames(windows: u32, window_frames: u32, overlap: u32) u32 {
+    const ov: u32 = if (overlap == 0) 1 else overlap;
+    return windows *| window_frames -| (windows - 1) *| ov;
+}
+
+/// Legal overlap ladder steps for prefix/suffix pins (source frames).
+pub fn isLegalLatentPrefixFrames(n: u32) bool {
+    return n == 5 or n == 22 or n == 39 or n == 56;
+}
+
+pub const isLegalLatentSuffixFrames = isLegalLatentPrefixFrames;
+
+/// HTTP builds with suffix / both-ends pins expose this on `/health`.
+pub const latent_suffix_supported = true;
+pub const late_pin_supported = true;
+pub const pin_output_flag_supported = true;
+pub const pin_noise_supported = true;
+
+pub const PinSide = enum { prefix, suffix };
+
+/// Per-pin-row noise scale: 0 at the inner edge (meeting free rows), `amount` at the outer edge.
+pub fn pinNoiseScale(side: PinSide, index: u32, count: u32, amount: f32) f32 {
+    if (amount <= 0 or count <= 1) return 0;
+    const t = @as(f32, @floatFromInt(index)) / @as(f32, @floatFromInt(count - 1));
+    return switch (side) {
+        .prefix => amount * (1.0 - t),
+        .suffix => amount * t,
+    };
+}
+
+pub fn outputVideoLatentT(latent_t: u32, pin_v_prefix_t: u32, pin_v_suffix_t: u32, prefix_output: bool, suffix_output: bool) u32 {
+    var t = latent_t;
+    if (!prefix_output) t -= pin_v_prefix_t;
+    if (!suffix_output) t -= pin_v_suffix_t;
+    return t;
+}
+
+pub fn outputAudioLatentT(audio_t: u32, pin_a_prefix_t: u32, pin_a_suffix_t: u32, prefix_output: bool, suffix_output: bool) u32 {
+    var t = audio_t;
+    if (!prefix_output) t -= pin_a_prefix_t;
+    if (!suffix_output) t -= pin_a_suffix_t;
+    return t;
+}
+/// This binary accepts `latent_out` together with refs on a hybrid pack (`/health`, pre-load).
+pub const ref_latent_out_supported = true;
+/// Refs may ride `latent_prefix_frames` / `latent_suffix_frames` on hybrid FL2VA+REF2VA packs.
+pub const ref_pins_supported = true;
+/// This binary accepts `latent_init_path` + `refine_sigmas` on FL2VA (`/health`).
+pub const latent_refine_supported = true;
+/// Spatial edit mask on refine (`latent_mask_path`, `mask_hold`, `mask_feather`).
+pub const edit_mask_supported = true;
+
+pub const LatentMaskKeys = struct {
+    pub const mask = "mask";
+};
+
+pub const MaskHold = enum {
+    noisy,
+    clean,
+};
+
+/// Re-voice: hold the init picture, denoise audio on a fixed 9-step schedule (`/health`).
+pub const audio_only_supported = true;
+pub const AUDIO_ONLY_STEPS = geometry.AUDIO_ONLY_STEPS;
+pub const MAX_STREAM_PROMPT_TOKENS = geometry.MAX_STREAM_PROMPT_TOKENS;
+
+/// The named refusal for a streamed prompt past `MAX_STREAM_PROMPT_TOKENS`; the streamed reserve
+/// prices exactly that many rows, so anything longer is over-budget by construction.
+pub const stream_prompt_refusal = "a streamed request refuses a prompt longer than 4096 tokens: shorten the prompt, or send the request unstreamed";
+
+pub fn streamPromptRefusal(tokens: usize) bool {
+    return tokens > MAX_STREAM_PROMPT_TOKENS;
+}
+
+/// The streamed estimate bills the encoder's attention as fused, which MLX verifies only at the shipped
+/// encoder's head width; a pack outside that envelope is streamed-not, never under-reserved.
+pub const STREAM_TE_HEAD_DIM = geometry.STREAM_TE_HEAD_DIM;
+pub const te_head_dim_refusal = "dit_streaming needs the shipped text encoder's head_dim 128, the only width MLX is verified to fuse attention at: send the request unstreamed";
+pub const streamTeHeadDimRefusal = geometry.streamTeHeadDimRefusal;
+
+pub const AudioHoldRange = struct {
+    start: u32,
+    end: u32,
+};
+
+/// Video-latent tail length for a source-frame overlap.
+pub fn overlapVideoLatentT(overlap_src_frames: u32) u32 {
+    return videoLatentT(overlap_src_frames);
+}
+
+/// Audio-latent tail length for a source-frame overlap.
+pub fn overlapAudioLatentT(overlap_src_frames: u32) u32 {
+    return temporalShape(overlap_src_frames).audio_t;
+}
+
+/// PCM samples trimmed per seam for `overlap` source frames.
+pub fn chainOverlapPcmSamples(overlap_src_frames: u32) usize {
+    return @as(usize, overlap_src_frames) * (audio_mod.SAMPLE_RATE / FPS);
+}
+
+/// Last temporal-token source-frame boundary at or before `requested` (within `clip_frames`).
+pub fn snapKeepEndFrame(requested: u32, clip_frames: u32) u32 {
+    var cum: u32 = 0;
+    var t: u32 = 0;
+    var best: u32 = 0;
+    while (cum <= clip_frames) {
+        const span = FRAME_PER_TOKEN[t % FRAME_PER_TOKEN.len];
+        cum += span;
+        if (cum <= requested) best = cum else break;
+        t += 1;
+    }
+    return best;
+}
+
+pub fn keepEndTrimError(snapped: u32, overlap_src_frames: u32) ?[]const u8 {
+    if (snapped < overlap_src_frames) return "trim end snaps below overlap — need at least 22 source frames kept after trim";
+    return null;
+}
+
+/// Exclusive hi on the video latent time axis for a snapped keep-end (source frames).
+pub fn videoLatentTHiExclusiveForKeepEnd(keep_end: u32) u32 {
+    if (keep_end == 0) return 0;
+    if (keep_end == 1) return 1;
+    const floor = alignRefFrameCount(@max(5, keep_end));
+    if (floor == 0) return 0;
+    const base = videoLatentT(floor);
+    if (keep_end > floor) return base + 1 else return base;
+}
+
+/// Matching exclusive hi on the audio latent time axis.
+pub fn audioLatentTHiExclusiveForKeepEnd(keep_end: u32) u32 {
+    if (keep_end == 0) return 0;
+    if (keep_end == 1) return temporalShape(1).audio_t;
+    const floor = alignRefFrameCount(@max(5, keep_end));
+    if (floor == 0) return 0;
+    return temporalShape(floor).audio_t;
+}
+
+/// Named refusal for HTTP 400 (`null` = ok). Refs are checked separately.
+/// `supports_fl2va` = the pack's config declares the `fl2va` task (a hybrid
+/// fl2va+ref2va pack passes; a REF2VA-only pack is refused by name).
+pub fn latentPrefixRequestError(
+    latent_prefix_frames: u32,
+    chain_windows: u32,
+    window_frames: u32,
+    supports_fl2va: bool,
+    has_latent_prefix_path: bool,
+) ?[]const u8 {
+    if (latent_prefix_frames == 0) return null;
+    if (chain_windows <= 1 and !has_latent_prefix_path) return "latent_prefix_frames requires chain_windows > 1";
+    if (!supports_fl2va) return "latent_prefix_frames is FL2VA only — load an FL2VA checkpoint";
+    if (window_frames == 1) return "num_frames 1 is a still and cannot use latent_prefix_frames";
+    if (!isLegalLatentPrefixFrames(latent_prefix_frames)) return "latent_prefix_frames must be one of 5, 22, 39, 56";
+    if (latent_prefix_frames >= window_frames) return "latent_prefix_frames must be less than num_frames per window";
+    return null;
+}
+
+/// `supports_fl2va` as in `latentPrefixRequestError`.
+pub fn latentSuffixRequestError(
+    latent_suffix_frames: u32,
+    chain_windows: u32,
+    window_frames: u32,
+    supports_fl2va: bool,
+    has_latent_suffix_path: bool,
+) ?[]const u8 {
+    _ = chain_windows;
+    if (latent_suffix_frames == 0) return null;
+    if (!has_latent_suffix_path) return "latent_suffix_frames requires latent_suffix_path";
+    if (!supports_fl2va) return "latent_suffix_frames is FL2VA only — load an FL2VA checkpoint";
+    if (window_frames == 1) return "num_frames 1 is a still and cannot use latent_suffix_frames";
+    if (!isLegalLatentSuffixFrames(latent_suffix_frames)) return "latent_suffix_frames must be one of 5, 22, 39, 56";
+    if (latent_suffix_frames >= window_frames) return "latent_suffix_frames must be less than num_frames per window";
+    return null;
+}
+
+/// Named refusal for the keyframe × latent-sidecar binding (HTTP 400, `null` = ok).
+pub fn keyframeSidecarBindingError(
+    has_first_anchor: bool,
+    has_last_anchor: bool,
+    has_latent_prefix_path: bool,
+    has_latent_suffix_path: bool,
+) ?[]const u8 {
+    if (has_first_anchor and has_latent_prefix_path)
+        return "a first-frame anchor cannot combine with a prefix pin — the pin owns the window's opening";
+    if (has_last_anchor and has_latent_suffix_path)
+        return "a last-frame anchor cannot combine with a suffix pin — the pin owns the window's ending";
+    return null;
+}
+
+/// Named refusal when identity stills and on-disk RefMods are mixed (`null` = ok).
+pub fn refModMixError(has_ref_mod_paths: bool, has_ref_images: bool) ?[]const u8 {
+    if (has_ref_mod_paths and has_ref_images) return "do not mix 'ref_mod_paths' with ref_images";
+    return null;
+}
+
+/// Latent RefMods skip Qwen vision blocks; only audio packs still get `<Audio j>`.
+pub fn refModLatentPresentationNeedsAudioLabel(has_latent: bool, kind: enum { image, video, audio }) bool {
+    return has_latent and kind == .audio;
+}
+
+pub fn refModLatentPresentationSkipsQwenVision(has_latent: bool, kind: enum { image, video, audio }) bool {
+    return has_latent and kind != .audio;
+}
+
+/// Named refusal when references share a request with latent pins or chained
+/// windows (`null` = ok). `latent_out` with refs is intentionally allowed.
+/// `ref_pins_ok` = hybrid FL2VA+REF2VA (`supports_fl2va` and refs on the pack).
+pub fn refCompatError(
+    has_refs: bool,
+    chain_windows: u32,
+    latent_prefix_frames: u32,
+    latent_suffix_frames: u32,
+    ref_pins_ok: bool,
+) ?[]const u8 {
+    if (!has_refs) return null;
+    if (chain_windows > 1)
+        return "chained windows cannot be used with references or ref_mod_paths";
+    const pins = latent_prefix_frames > 0 or latent_suffix_frames > 0;
+    if (pins and !ref_pins_ok)
+        return "latent prefix/suffix pins with references require an FL2VA+REF2VA hybrid pack";
+    return null;
+}
+
+/// DiT rows ref2va blocks add beyond the target-only `config.requestRows` estimate.
+pub const refCondRows = geometry.refCondRows;
+
+pub fn latentPinWindowError(
+    latent_prefix_frames: u32,
+    latent_suffix_frames: u32,
+    window_frames: u32,
+) ?[]const u8 {
+    if (latent_prefix_frames == 0 and latent_suffix_frames == 0) return null;
+    const shape = temporalShape(window_frames);
+    var v_pin: u32 = 0;
+    var a_pin: u32 = 0;
+    if (latent_prefix_frames > 0) {
+        v_pin += overlapVideoLatentT(latent_prefix_frames);
+        a_pin += overlapAudioLatentT(latent_prefix_frames);
+    }
+    if (latent_suffix_frames > 0) {
+        v_pin += overlapVideoLatentT(latent_suffix_frames);
+        a_pin += overlapAudioLatentT(latent_suffix_frames);
+    }
+    if (v_pin >= shape.latent_t) return "latent pin spans must leave at least one free video latent frame";
+    if (a_pin >= shape.audio_t) return "latent pin spans must leave at least one free audio latent step";
+    return null;
+}
+
+fn audioRefineCarryOk(
+    step: u32,
+    have_latent_prefix: bool,
+    have_latent_suffix: bool,
+    prefix_from: u32,
+    suffix_from: u32,
+) bool {
+    if (have_latent_prefix and step < prefix_from) return false;
+    if (have_latent_suffix and step < suffix_from) return false;
+    return true;
+}
+
+pub fn latentPinAdvancedRequestError(
+    prefix_from: u32,
+    suffix_from: u32,
+    prefix_output: bool,
+    suffix_output: bool,
+    pin_noise: f32,
+    prefix_frames: u32,
+    suffix_frames: u32,
+    chain_windows: u32,
+    schedule_steps: u32,
+) ?[]const u8 {
+    const has_pin = prefix_frames > 0 or suffix_frames > 0;
+    if (prefix_from == 0 and suffix_from == 0 and prefix_output and suffix_output and pin_noise == 0) return null;
+    if (prefix_from > 0 or suffix_from > 0) {
+        if (!has_pin) return "latent_prefix_from_step and latent_suffix_from_step require latent pins";
+        if (chain_windows > 1) return "latent_prefix_from_step and latent_suffix_from_step cannot be used with chain_windows > 1";
+        if (prefix_frames > 0 and prefix_from >= schedule_steps) return "latent_prefix_from_step must be less than the sampling schedule length";
+        if (suffix_frames > 0 and suffix_from >= schedule_steps) return "latent_suffix_from_step must be less than the sampling schedule length";
+    }
+    if (!prefix_output and prefix_frames == 0) return "latent_prefix_output:false requires latent_prefix_frames";
+    if (!suffix_output and suffix_frames == 0) return "latent_suffix_output:false requires latent_suffix_frames";
+    if (pin_noise < 0 or pin_noise > 1) return "latent_pin_noise must be in [0, 1]";
+    if (pin_noise > 0 and !has_pin) return "latent_pin_noise requires latent pins";
+    return null;
+}
+
+pub const LatentSidecarKeys = struct {
+    pub const video = "video_latent";
+    pub const audio = "audio_latent";
+    pub const pack_meta = "pack";
+    pub const pack_fl2va = "fl2va";
+};
+
+/// `MLX_SERVE_H3_PIN_TRACE=<dir>` writes the pinned latent tail before denoise
+/// (`pin-N.safetensors`) and, on a chain, window 0's full latent
+/// (`window0.safetensors`). Absent or empty = no files. Inference thread only.
+var pin_trace_seq: u32 = 0;
+
+fn pinTraceDir() ?[]const u8 {
+    const raw = env.span(.MLX_SERVE_H3_PIN_TRACE) orelse return null;
+    return if (raw.len == 0) null else raw;
+}
+
+fn writeNamedSidecar(name: []const u8, video: mlx.mlx_array, audio: mlx.mlx_array, s: S) void {
+    const dir = pinTraceDir() orelse return;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const written = std.fmt.bufPrint(buf[0 .. buf.len - 1], "{s}/{s}", .{ dir, name }) catch return;
+    buf[written.len] = 0;
+    const path: [:0]const u8 = buf[0..written.len :0];
+    saveLatentSidecar(path.ptr, video, audio, s) catch |err| {
+        log.warn("[minimax-h3] pin trace write {s} failed: {}\n", .{ path, err });
+        return;
+    };
+    log.info("[minimax-h3] pin trace wrote {s}\n", .{path});
+}
+
+fn writePinTrace(video: mlx.mlx_array, audio: mlx.mlx_array, s: S) void {
+    var namebuf: [32]u8 = undefined;
+    const name = std.fmt.bufPrint(&namebuf, "pin-{d}.safetensors", .{pin_trace_seq}) catch return;
+    pin_trace_seq += 1;
+    writeNamedSidecar(name, video, audio, s);
+}
+
+pub fn saveLatentSidecar(path_z: [*:0]const u8, video: mlx.mlx_array, audio: mlx.mlx_array, s: S) !void {
+    const vc = try contig(video, s);
+    defer _ = mlx.mlx_array_free(vc);
+    const ac = try contig(audio, s);
+    defer _ = mlx.mlx_array_free(ac);
+    try mlx.check(mlx.mlx_array_eval(vc));
+    try mlx.check(mlx.mlx_array_eval(ac));
+    const tmap = mlx.mlx_map_string_to_array_new();
+    defer _ = mlx.mlx_map_string_to_array_free(tmap);
+    _ = mlx.mlx_map_string_to_array_insert(tmap, LatentSidecarKeys.video, vc);
+    _ = mlx.mlx_map_string_to_array_insert(tmap, LatentSidecarKeys.audio, ac);
+    const mmap = mlx.mlx_map_string_to_string_new();
+    defer _ = mlx.mlx_map_string_to_string_free(mmap);
+    _ = mlx.mlx_map_string_to_string_insert(mmap, LatentSidecarKeys.pack_meta, LatentSidecarKeys.pack_fl2va);
+    try mlx.check(mlx.mlx_save_safetensors(path_z, tmap, mmap));
+}
+
+pub fn loadLatentSidecar(allocator: std.mem.Allocator, path_z: [*:0]const u8, s: S) !struct { video: mlx.mlx_array, audio: mlx.mlx_array } {
+    var tensor_map = mlx.mlx_map_string_to_array_new();
+    defer _ = mlx.mlx_map_string_to_array_free(tensor_map);
+    var meta_map = mlx.mlx_map_string_to_string_new();
+    defer _ = mlx.mlx_map_string_to_string_free(meta_map);
+    // mmap-backed safetensors on the GPU stream build Load ops that refuse
+    // eval_gpu; materialize on CPU first, then copy to the inference stream.
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    try mlx.check(mlx.mlx_load_safetensors(&tensor_map, &meta_map, path_z, cpu));
+    var pack_c: [*:0]const u8 = undefined;
+    if (mlx.mlx_map_string_to_string_get(&pack_c, meta_map, LatentSidecarKeys.pack_meta) != 0 or
+        !std.mem.eql(u8, std.mem.span(pack_c), LatentSidecarKeys.pack_fl2va))
+        return error.BadLatentSidecarPack;
+    var v_raw = mlx.mlx_array_new();
+    if (mlx.mlx_map_string_to_array_get(&v_raw, tensor_map, LatentSidecarKeys.video) != 0) return error.MissingVideoLatent;
+    var a_raw = mlx.mlx_array_new();
+    if (mlx.mlx_map_string_to_array_get(&a_raw, tensor_map, LatentSidecarKeys.audio) != 0) return error.MissingAudioLatent;
+    try mlx.check(mlx.mlx_array_eval(v_raw));
+    try mlx.check(mlx.mlx_array_eval(a_raw));
+    const v_cpu = try contig(v_raw, cpu);
+    defer _ = mlx.mlx_array_free(v_raw);
+    const a_cpu = try contig(a_raw, cpu);
+    defer _ = mlx.mlx_array_free(a_raw);
+    const v = try contig(v_cpu, s);
+    const a = try contig(a_cpu, s);
+    _ = mlx.mlx_array_free(v_cpu);
+    _ = mlx.mlx_array_free(a_cpu);
+    try mlx.check(mlx.mlx_array_eval(v));
+    try mlx.check(mlx.mlx_array_eval(a));
+    _ = allocator;
+    return .{ .video = v, .audio = a };
+}
+
+pub fn saveLatentMask(path_z: [*:0]const u8, mask: mlx.mlx_array, s: S) !void {
+    const mc = try contig(mask, s);
+    defer _ = mlx.mlx_array_free(mc);
+    try mlx.check(mlx.mlx_array_eval(mc));
+    const tmap = mlx.mlx_map_string_to_array_new();
+    defer _ = mlx.mlx_map_string_to_array_free(tmap);
+    _ = mlx.mlx_map_string_to_array_insert(tmap, LatentMaskKeys.mask, mc);
+    const mmap = mlx.mlx_map_string_to_string_new();
+    defer _ = mlx.mlx_map_string_to_string_free(mmap);
+    try mlx.check(mlx.mlx_save_safetensors(path_z, tmap, mmap));
+}
+
+pub fn loadLatentMask(path_z: [*:0]const u8, s: S) !mlx.mlx_array {
+    var tensor_map = mlx.mlx_map_string_to_array_new();
+    defer _ = mlx.mlx_map_string_to_array_free(tensor_map);
+    var meta_map = mlx.mlx_map_string_to_string_new();
+    defer _ = mlx.mlx_map_string_to_string_free(meta_map);
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    try mlx.check(mlx.mlx_load_safetensors(&tensor_map, &meta_map, path_z, cpu));
+    var raw = mlx.mlx_array_new();
+    if (mlx.mlx_map_string_to_array_get(&raw, tensor_map, LatentMaskKeys.mask) != 0) return error.MissingLatentMask;
+    try mlx.check(mlx.mlx_array_eval(raw));
+    const on_cpu = try contig(raw, cpu);
+    defer _ = mlx.mlx_array_free(raw);
+    const f32v = try astype(on_cpu, mlx.mlx_dtype.float32, cpu);
+    defer _ = mlx.mlx_array_free(on_cpu);
+    const on_s = try contig(f32v, s);
+    _ = mlx.mlx_array_free(f32v);
+    try mlx.check(mlx.mlx_array_eval(on_s));
+    return on_s;
+}
+
+/// Row-grid mask vs init latent (`null` = ok). The mask is `[T_lat, H/32, W/32]`.
+pub fn refineMaskGeometryError(
+    m_t: u32,
+    m_h: u32,
+    m_w: u32,
+    v_t: u32,
+    v_h: u32,
+    v_w: u32,
+) ?[]const u8 {
+    const want_h = v_h / PATCH_H;
+    const want_w = v_w / PATCH_W;
+    if (m_t != v_t) return "'latent_mask_path' frame count must match latent_init_path";
+    if (m_h != want_h or m_w != want_w)
+        return "'latent_mask_path' canvas must match latent_init_path (latent H×W × 16 = width×height)";
+    return null;
+}
+
+pub fn editMaskRequestError(has_mask: bool, has_init: bool, chain_windows: u32, hold_raw: ?[]const u8) ?[]const u8 {
+    if (!has_mask) return null;
+    if (!has_init) return "latent_mask_path requires latent_init_path";
+    if (chain_windows > 1) return "latent refine edit mask does not support chain_windows > 1";
+    if (hold_raw) |raw| {
+        if (!std.mem.eql(u8, raw, "clean") and !std.mem.eql(u8, raw, "noisy"))
+            return "'mask_hold' must be \"clean\" or \"noisy\"";
+    }
+    return null;
+}
+
+/// Values must be 0 or 1 when `feather_tokens == 0` (`null` = ok).
+pub fn latentMaskBinaryError(data: []const f32, feather_tokens: u32) ?[]const u8 {
+    if (feather_tokens > 0) return null;
+    for (data) |v| {
+        if (!std.math.isFinite(v)) return "'latent_mask_path' mask values must be 0 or 1 unless mask_feather is set";
+        if (v != 0 and v != 1) return "'latent_mask_path' mask values must be 0 or 1 unless mask_feather is set";
+    }
+    return null;
+}
+
+fn maskCellOpposite(a: f32, b: f32) bool {
+    return (a <= 0.5 and b > 0.5) or (a > 0.5 and b <= 0.5);
+}
+
+/// Linear edge ramp over `feather_tokens` row-cells on a binary mask (tests / caller-owned buffer).
+pub fn featherLatentMaskInPlace(allocator: std.mem.Allocator, data: []f32, t: u32, h: u32, w: u32, feather_tokens: u32) !void {
+    if (feather_tokens == 0) return;
+    const bin = try allocator.dupe(f32, data);
+    defer allocator.free(bin);
+    const idx = struct {
+        fn f(tt: u32, hh: u32, ww: u32, h_tot: u32, w_tot: u32) usize {
+            return (@as(usize, tt) * @as(usize, h_tot) + @as(usize, hh)) * @as(usize, w_tot) + @as(usize, ww);
+        }
+    }.f;
+    const wt = t;
+    const rad = feather_tokens;
+    for (0..wt) |tt| {
+        for (0..h) |hh| {
+            for (0..w) |ww| {
+                const i = idx(@intCast(tt), @intCast(hh), @intCast(ww), h, w);
+                const v = bin[i];
+                if (v != 0 and v != 1) continue;
+                var dist: u32 = rad + 1;
+                for (0..wt) |st| {
+                    for (0..h) |sh| {
+                        for (0..w) |sw| {
+                            const j = idx(@intCast(st), @intCast(sh), @intCast(sw), h, w);
+                            if (!maskCellOpposite(v, bin[j])) continue;
+                            const d = @max(@abs(@as(i32, @intCast(tt)) - @as(i32, @intCast(st))), @max(
+                                @abs(@as(i32, @intCast(hh)) - @as(i32, @intCast(sh))),
+                                @abs(@as(i32, @intCast(ww)) - @as(i32, @intCast(sw))),
+                            ));
+                            const du: u32 = @intCast(d);
+                            if (du < dist) dist = du;
+                        }
+                    }
+                }
+                if (dist > 0 and dist <= rad) {
+                    const t_blend = @as(f32, @floatFromInt(rad + 1 - dist)) / @as(f32, @floatFromInt(rad + 1));
+                    data[i] = if (v > 0.5) t_blend else 1.0 - t_blend;
+                }
+            }
+        }
+    }
+}
+
+/// Row tags for `PackedLayout.video_hold_tags`: mask **1 = redraw** → tag 0;
+/// held rows → tag 1 (conditioning timestep).
+pub fn maskHoldTagsFromData(allocator: std.mem.Allocator, mask: []const f32) ![]u8 {
+    const out = try allocator.alloc(u8, mask.len);
+    for (mask, 0..) |v, i| out[i] = if (v > 0.5) 0 else 1;
+    return out;
+}
+
+pub fn maskHoldTagsFromMask(allocator: std.mem.Allocator, mask: mlx.mlx_array, s: S) ![]u8 {
+    const host = try copyArrayF32(allocator, mask, s);
+    defer allocator.free(host);
+    return maskHoldTagsFromData(allocator, host);
+}
+
+fn videoFrameRows(lat_h: u32, lat_w: u32) u32 {
+    return (lat_h / PATCH_H) * (lat_w / PATCH_W);
+}
+
+fn slicePackedVideoRowsT(rows: mlx.mlx_array, t0: u32, t_len: u32, lat_h: u32, lat_w: u32, s: S) !mlx.mlx_array {
+    const fr = videoFrameRows(lat_h, lat_w);
+    const lo: c_int = @intCast(t0 * fr);
+    const hi: c_int = @intCast((t0 + t_len) * fr);
+    return sliceRows(rows, lo, hi, s);
+}
+
+fn sliceMaskT(mask: mlx.mlx_array, t0: u32, t_len: u32, s: S) !mlx.mlx_array {
+    const lo: c_int = @intCast(t0);
+    const hi: c_int = @intCast(t0 + t_len);
+    return sliceAxis0(mask, lo, hi, s);
+}
+
+fn restoreMaskedVideoRows(
+    video_x: mlx.mlx_array,
+    init_rows: mlx.mlx_array,
+    epsilon: mlx.mlx_array,
+    mask: mlx.mlx_array,
+    sigma: f64,
+    hold: MaskHold,
+    at_clean: bool,
+    latent_t: u32,
+    lat_h: u32,
+    lat_w: u32,
+    s: S,
+) !mlx.mlx_array {
+    const lh2: c_int = @intCast(lat_h / PATCH_H);
+    const lw2: c_int = @intCast(lat_w / PATCH_W);
+    const pd: c_int = @intCast(mlx.getShape(video_x)[1]);
+    const v4 = try reshape(video_x, &[_]c_int{ @intCast(latent_t), lh2, lw2, pd }, s);
+    defer _ = mlx.mlx_array_free(v4);
+    const z4 = try reshape(init_rows, &[_]c_int{ @intCast(latent_t), lh2, lw2, pd }, s);
+    defer _ = mlx.mlx_array_free(z4);
+    const e4 = try reshape(epsilon, &[_]c_int{ @intCast(latent_t), lh2, lw2, pd }, s);
+    defer _ = mlx.mlx_array_free(e4);
+    const m3 = try reshape(mask, &[_]c_int{ @intCast(latent_t), lh2, lw2 }, s);
+    defer _ = mlx.mlx_array_free(m3);
+    var hold_mixed: ?mlx.mlx_array = null;
+    defer {
+        if (hold_mixed) |x| _ = mlx.mlx_array_free(x);
+    }
+    const hold_src = if (hold == .clean or at_clean)
+        z4
+    else blk: {
+        hold_mixed = try mixInit(z4, e4, sigma, s);
+        break :blk hold_mixed.?;
+    };
+    const m4 = try reshape(m3, &[_]c_int{ @intCast(latent_t), lh2, lw2, 1 }, s);
+    defer _ = mlx.mlx_array_free(m4);
+    const one = try scalarLike(1.0, m4, s);
+    defer _ = mlx.mlx_array_free(one);
+    const hold_w = try subA(one, m4, s);
+    defer _ = mlx.mlx_array_free(hold_w);
+    const hold_part = try mulA(hold_w, hold_src, s);
+    defer _ = mlx.mlx_array_free(hold_part);
+    const draw_part = try mulA(m4, v4, s);
+    defer _ = mlx.mlx_array_free(draw_part);
+    const out4 = try addA(hold_part, draw_part, s);
+    const nrow: c_int = @as(c_int, @intCast(latent_t)) * lh2 * lw2;
+    const out = try reshape(out4, &[_]c_int{ nrow, pd }, s);
+    _ = mlx.mlx_array_free(out4);
+    _ = mlx.mlx_array_free(video_x);
+    return out;
+}
+
+/// Blend mask rows on the refine window inside a longer packed video tensor (pins sit outside).
+fn restoreMaskedVideoWindow(
+    video_x: mlx.mlx_array,
+    row_off: c_int,
+    row_n: c_int,
+    init_rows: mlx.mlx_array,
+    epsilon: mlx.mlx_array,
+    mask: mlx.mlx_array,
+    sigma: f64,
+    hold: MaskHold,
+    at_clean: bool,
+    latent_t: u32,
+    lat_h: u32,
+    lat_w: u32,
+    s: S,
+) !mlx.mlx_array {
+    const total: c_int = @intCast(mlx.getShape(video_x)[0]);
+    if (row_off == 0 and row_n == total)
+        return restoreMaskedVideoRows(video_x, init_rows, epsilon, mask, sigma, hold, at_clean, latent_t, lat_h, lat_w, s);
+    var head: ?mlx.mlx_array = null;
+    defer {
+        if (head) |x| _ = mlx.mlx_array_free(x);
+    }
+    if (row_off > 0) head = try sliceRows(video_x, 0, row_off, s);
+    const mid = try sliceRows(video_x, row_off, row_off + row_n, s);
+    const mid2 = try restoreMaskedVideoRows(mid, init_rows, epsilon, mask, sigma, hold, at_clean, latent_t, lat_h, lat_w, s);
+    var tail: ?mlx.mlx_array = null;
+    defer {
+        if (tail) |x| _ = mlx.mlx_array_free(x);
+    }
+    if (row_off + row_n < total) tail = try sliceRows(video_x, row_off + row_n, total, s);
+    _ = mlx.mlx_array_free(video_x);
+    if (head) |h| {
+        if (tail) |t| {
+            head = null;
+            tail = null;
+            return concat(&[_]mlx.mlx_array{ h, mid2, t }, 0, s);
+        }
+        head = null;
+        return concat(&[_]mlx.mlx_array{ h, mid2 }, 0, s);
+    }
+    if (tail) |t| {
+        tail = null;
+        return concat(&[_]mlx.mlx_array{ mid2, t }, 0, s);
+    }
+    return mid2;
+}
+
+/// Start state for a masked refine: held rows follow `mask_hold` at `sigma0` before step 0.
+pub fn maskedRefineVideoInit(
+    init_rows: mlx.mlx_array,
+    epsilon: mlx.mlx_array,
+    mask: mlx.mlx_array,
+    sigma0: f64,
+    hold: MaskHold,
+    latent_t: u32,
+    lat_h: u32,
+    lat_w: u32,
+    s: S,
+) !mlx.mlx_array {
+    const mixed = try mixInit(init_rows, epsilon, sigma0, s);
+    return restoreMaskedVideoRows(mixed, init_rows, epsilon, mask, sigma0, hold, false, latent_t, lat_h, lat_w, s);
+}
+
 /// Text-to-audio-video. Dispatches: `chain_windows > 1` runs N single-window
 /// generations chained by fl2va keyframes (`generateChain`); everything else
 /// is one window (`generateOne`).
@@ -4157,6 +5809,64 @@ pub fn loadDit(allocator: std.mem.Allocator, path: []const u8, cfg: Config, dt: 
     return Model.load(allocator, &dw, cfg, dt, s);
 }
 
+/// DiT with block-quant tensors skipped at load and read through `dit_streamer` during denoise.
+pub fn loadDitStreaming(allocator: std.mem.Allocator, path: []const u8, cfg: Config, dt: mlx.mlx_dtype, s: S) !Model {
+    var header = try dit_stream_mod.scanHeader(allocator, path);
+    defer header.deinit();
+    var plan = try dit_stream_mod.planStreamed(allocator, &header, cfg.num_layers, .{ .pipeline = true });
+    errdefer plan.deinit(allocator);
+    var streamer = try dit_stream_mod.BlockStreamer.init(allocator, path, cfg.num_layers, .{ .pipeline = true }, s);
+    errdefer streamer.deinit();
+    log.info("[minimax-h3] dit stream: {d} blocks, {d:.2} GiB/slot x {d}\n", .{
+        streamer.plan.streamed.len,
+        @as(f64, @floatFromInt(streamer.slot_bytes)) / (1024.0 * 1024.0 * 1024.0),
+        streamer.slots.len,
+    });
+    dit_stream_mod.setLoadSkipPlan(&plan);
+    defer dit_stream_mod.setLoadSkipPlan(null);
+    var dw = try model_mod.loadWeightsSingleFileOpt(allocator, path, .{ .skip = dit_stream_mod.loadSkipKey });
+    defer dw.deinit();
+    var model = try Model.loadInner(allocator, &dw, cfg, dt, s, &plan);
+    plan.deinit(allocator);
+    model.dit_streamer = streamer;
+    return model;
+}
+
+fn streamAttachBlock(b: *BlockW, slot: *const dit_stream_mod.SlotArrays) void {
+    attachFused(&b.attn.qkv, "attn.qkv_proj", slot);
+    attachProj(&b.attn.out, "attn.out_proj", slot);
+    attachProj(&b.mlp.fc1, "mlp.fc1", slot);
+    attachProj(&b.mlp.fc2, "mlp.fc2", slot);
+}
+
+fn attachFused(q: *Qkv, part: []const u8, slot: *const dit_stream_mod.SlotArrays) void {
+    switch (q.*) {
+        .fused => attachMf(&q.fused, part, slot),
+        .split => {},
+    }
+}
+
+fn attachProj(p: *Proj, part: []const u8, slot: *const dit_stream_mod.SlotArrays) void {
+    switch (p.*) {
+        .full => attachMf(&p.full, part, slot),
+        .low => {},
+    }
+}
+
+fn attachMf(l: *MfLinear, part: []const u8, slot: *const dit_stream_mod.SlotArrays) void {
+    if (!l.quantized) return;
+    var key_buf: [96]u8 = undefined;
+    if (std.fmt.bufPrint(&key_buf, "{s}\x1f{s}", .{ part, "weight" })) |k| {
+        if (slot.arrays.get(k)) |w| l.w = w;
+    } else |_| {}
+    if (std.fmt.bufPrint(&key_buf, "{s}\x1f{s}", .{ part, "scales" })) |k| {
+        if (slot.arrays.get(k)) |sc| l.scales = sc;
+    } else |_| {}
+    if (std.fmt.bufPrint(&key_buf, "{s}\x1f{s}", .{ part, "biases" })) |k| {
+        if (slot.arrays.get(k)) |bi| l.biases = bi;
+    } else |_| {}
+}
+
 /// One window, with STAGED residency: the 50-layer text encoder (~48 GB bf16)
 /// and the DiT (~62 GB bf16) cannot both be resident on a 128 GB machine, so
 /// the encoder is loaded, run, and freed before the DiT loads.
@@ -4198,6 +5908,9 @@ fn generateOne(
     defer allocator.free(ids);
     for (ids_u32, 0..) |v, i| ids[i] = @intCast(v);
     log.info("[minimax-h3] prompt -> {d} tokens ({d} ms)\n", .{ ids.len, phase_timer.lapMs() });
+    // The streamed reserve prices MAX_STREAM_PROMPT_TOKENS rows of prompt; a longer prompt would
+    // exceed it at the TE's mask and in the DiT's rows. Refused HERE, before any TE weight loads.
+    if (req.dit_streaming and streamPromptRefusal(ids.len)) return error.StreamPromptTooLong;
 
     // ── 1.5 keyframes + ref2va references -> condition rows (both encoders
     //       loaded and FREED before the text encoder, keeping the staged
@@ -4244,43 +5957,83 @@ fn generateOne(
         }
 
         if (needs_visual) {
-            var vw0 = try model_mod.loadWeightsSingleFile(allocator, paths.vae);
-            defer vw0.deinit();
-            var enc = try vae_mod.Encoder.load(allocator, &vw0, s);
-            defer enc.deinit();
-            for (req.keyframes, 0..) |kf, ki| {
-                anchors_buf[ki] = kf.anchor;
-                const lat = try enc.encodeImage(kf.pixels, req.encode_lift, allocator, s);
-                defer _ = mlx.mlx_array_free(lat);
-                try rows_list.append(allocator, try patchifyVideo(lat, s));
-            }
-            anchors = anchors_buf[0..req.keyframes.len];
+            var need_video_vae = req.keyframes.len > 0;
             for (req.refs) |m| {
                 if (m.ref.kind == .audio) continue;
-                const px = m.pixels orelse return error.RefMissingPixels;
-                // encodeImage IS encodeVideo at T == 1; naming the two apart
-                // keeps the call site readable, not the behaviour different.
-                const lat = try enc.encodeVideo(px, req.encode_lift, allocator, s);
-                defer _ = mlx.mlx_array_free(lat);
-                const got_t: u32 = @intCast(mlx.getShape(lat)[2]);
-                const want_t: u32 = if (m.ref.kind == .image) 1 else m.ref.latent_t;
-                // The layout budgeted rows from `latent_t`; a VAE that returned
-                // a different depth would silently shift every later segment.
-                if (got_t != want_t) return error.RefLatentDepthMismatch;
+                if (m.latent == null) need_video_vae = true;
+            }
+            var enc: ?vae_mod.Encoder = null;
+            defer if (enc) |*e| e.deinit();
+            if (need_video_vae) {
+                var vw0 = try model_mod.loadWeightsSingleFile(allocator, paths.vae);
+                defer vw0.deinit();
+                enc = try vae_mod.Encoder.load(allocator, &vw0, s);
+                // The encoder copies and upcasts every tensor it keeps, lazily: evaluate those copies while
+                // the file map is still open, so the map's whole-file bytes are released BEFORE the encode
+                // loop instead of staying alive as the copies' unevaluated source.
+                try mlx.evalFields(enc.?);
+            }
+            if (req.keyframes.len > 0) {
+                for (req.keyframes, 0..) |kf, ki| {
+                    anchors_buf[ki] = kf.anchor;
+                    const lat = try enc.?.encodeImage(kf.pixels, req.encode_lift, allocator, s);
+                    defer _ = mlx.mlx_array_free(lat);
+                    try rows_list.append(allocator, try patchifyVideo(lat, s));
+                }
+                anchors = anchors_buf[0..req.keyframes.len];
+            }
+            for (req.refs) |m| {
+                if (m.ref.kind == .audio) continue;
+                const lat_owned = m.latent == null;
+                const lat = if (m.latent) |stored| blk: {
+                    const got_t: u32 = @intCast(mlx.getShape(stored)[2]);
+                    const want_t: u32 = if (m.ref.kind == .image) 1 else m.ref.latent_t;
+                    if (got_t != want_t) return error.RefLatentDepthMismatch;
+                    break :blk stored;
+                } else blk: {
+                    const px = m.pixels orelse return error.RefMissingPixels;
+                    const encoded = try enc.?.encodeVideo(px, req.encode_lift, allocator, s);
+                    const got_t: u32 = @intCast(mlx.getShape(encoded)[2]);
+                    const want_t: u32 = if (m.ref.kind == .image) 1 else m.ref.latent_t;
+                    if (got_t != want_t) return error.RefLatentDepthMismatch;
+                    break :blk encoded;
+                };
+                defer {
+                    if (lat_owned) _ = mlx.mlx_array_free(lat);
+                }
                 try rows_list.append(allocator, try patchifyVideo(lat, s));
             }
         }
         if (needs_audio) {
-            const apath = paths.audio_vae orelse return error.RefAudioNeedsAudioVae;
-            var aw = try model_mod.loadWeightsSingleFile(allocator, apath);
-            defer aw.deinit();
+            var need_audio_vae = false;
             for (req.refs) |m| {
                 if (m.ref.audio_t == 0) continue;
-                const wav = m.waveform orelse return error.RefMissingAudio;
-                const z = try audio_mod.encode(allocator, &aw, wav, s);
-                defer _ = mlx.mlx_array_free(z);
-                if (@as(u32, @intCast(mlx.getShape(z)[3])) != m.ref.audio_t)
-                    return error.RefAudioLengthMismatch;
+                if (m.latent == null) need_audio_vae = true;
+            }
+            var aw: ?model_mod.Weights = null;
+            defer if (aw) |*w| w.deinit();
+            if (need_audio_vae) {
+                const apath = paths.audio_vae orelse return error.RefAudioNeedsAudioVae;
+                aw = try model_mod.loadWeightsSingleFile(allocator, apath);
+            }
+            for (req.refs) |m| {
+                if (m.ref.audio_t == 0) continue;
+                const z_owned = m.latent == null;
+                const z = if (m.latent) |stored| blk: {
+                    if (m.ref.kind != .audio) return error.RefMissingAudio;
+                    if (@as(u32, @intCast(mlx.getShape(stored)[3])) != m.ref.audio_t)
+                        return error.RefAudioLengthMismatch;
+                    break :blk stored;
+                } else blk: {
+                    const wav = m.waveform orelse return error.RefMissingAudio;
+                    const encoded = try audio_mod.encode(allocator, &aw.?, wav, s);
+                    if (@as(u32, @intCast(mlx.getShape(encoded)[3])) != m.ref.audio_t)
+                        return error.RefAudioLengthMismatch;
+                    break :blk encoded;
+                };
+                defer {
+                    if (z_owned) _ = mlx.mlx_array_free(z);
+                }
                 try arows_list.append(allocator, try audioLatentToRows(z, s));
             }
             // AUDIO_COND_TIMESTEP is 1.0 and the reference only augments below
@@ -4421,6 +6174,11 @@ fn generateOne(
 
     // ref2va references, in `resolveRefs` order.
     for (req.refs) |m| {
+        if (m.latent != null) {
+            if (m.ref.kind == .audio)
+                try addLabel(allocator, &tok, &present, &label_ids, try h3v.labelFor(&label_buf, .audio, m.ref.ordinal));
+            continue;
+        }
         switch (m.ref.kind) {
             .audio => try addLabel(allocator, &tok, &present, &label_ids, try h3v.labelFor(&label_buf, .audio, m.ref.ordinal)),
             .image => {
@@ -4482,30 +6240,39 @@ fn generateOne(
         const needs_vision = for (present.items) |it| {
             if (it == .vision) break true;
         } else false;
-        // The weights map is opened only when something has to be read from it.
+        const te_stream = req.dit_streaming and req.resident == null;
         var tw: ?Weights = null;
         defer if (tw) |*w| w.deinit();
-        if (req.resident == null or req.resident.?.te == null or (needs_vision and req.resident.?.te.?.vision == null))
+        if (!te_stream and (req.resident == null or req.resident.?.te == null or (needs_vision and req.resident.?.te.?.vision == null)))
             tw = try model_mod.loadWeightsSingleFile(allocator, paths.text_encoder);
         var te_local: ?TextEncoder = null;
         defer if (te_local) |*t| t.deinit();
         const te: *TextEncoder = if (req.resident) |r| rb: {
             if (r.te == null) r.te = try TextEncoder.load(allocator, &tw.?, req.geometry.te, dt, s) else log.info("[minimax-h3] text encoder: resident hit\n", .{});
             break :rb &r.te.?;
+        } else if (te_stream) sb: {
+            te_stream_mod.setFilter(.{ .skip_vision = !needs_vision });
+            defer te_stream_mod.setFilter(null);
+            tw = try model_mod.loadWeightsSingleFileOpt(allocator, paths.text_encoder, .{ .skip = te_stream_mod.loadSkipKey });
+            te_local = try TextEncoder.loadEmbedOnly(allocator, &tw.?, req.geometry.te, dt, s);
+            break :sb &te_local.?;
         } else lb: {
             te_local = try TextEncoder.load(allocator, &tw.?, req.geometry.te, dt, s);
             break :lb &te_local.?;
         };
-        // The tower is 1.2 GB and only the presentation knows whether anything
-        // needs it — a keyframe with vision blocks off, or an audio-only ref
-        // set, does not.
-        if (needs_vision and te.vision == null) try te.loadVision(&tw.?, s);
-        var e = try te.encodeItems(allocator, present.items, s);
+        if (needs_vision and te.vision == null) {
+            if (te_stream) {
+                te_stream_mod.setFilter(.{ .retain_layer = null, .skip_vision = false });
+                defer te_stream_mod.setFilter(null);
+                var wv = try model_mod.loadWeightsSingleFileOpt(allocator, paths.text_encoder, .{ .skip = te_stream_mod.loadSkipKey });
+                defer wv.deinit();
+                try te.loadVision(&wv, s);
+            } else try te.loadVision(&tw.?, s);
+        }
+        const te_path: ?[]const u8 = if (te_stream) paths.text_encoder else null;
+        var e = try te.encodeItemsOpt(allocator, present.items, te_path, s);
         errdefer e.deinit();
         try mlx.check(mlx.mlx_array_eval(e.hidden));
-        // Read while the encoder is still resident: this stage is one term of
-        // `config.peakBytes`, and a bill nobody can check against the running
-        // process is how the DiT term stayed 12 GiB wrong for months.
         _ = mlx.mlx_get_active_memory(&te_active);
         break :blk e;
     };
@@ -4514,20 +6281,43 @@ fn generateOne(
     _ = mlx.mlx_clear_cache();
     const te_len: u32 = @intCast(mlx.getShape(text_hidden)[0]);
     const te_ms = phase_timer.lapMs();
+    const te_mode: []const u8 = if (req.resident != null) "kept" else if (req.dit_streaming) "layer-streamed" else "released";
     log.info("[minimax-h3] text encoded ({d} rows, {d} vision), encoder resident {d:.2} GB, {s} ({d} ms load+encode)\n", .{
         te_len,
         te_len - @as(u32, @intCast(ids.len)),
         @as(f64, @floatFromInt(te_active)) / (1024.0 * 1024.0 * 1024.0),
-        if (req.resident != null) "kept" else "released",
+        te_mode,
         te_ms,
     });
 
     // ── 4. DiT sampling ──
-    var layout = try PackedLayout.initFull(allocator, te_len, shape.latent_t, lat_h, lat_w, shape.audio_t, anchors, shape.frame_count, ref_blocks);
+    const prefix_frames = req.latent_prefix_frames;
+    const suffix_frames = req.latent_suffix_frames;
+    const have_latent_prefix = req.chain_prefix_video_latent != null and prefix_frames > 0;
+    const have_latent_suffix = req.chain_suffix_video_latent != null and suffix_frames > 0;
+    const pin_v_prefix_t: u32 = if (have_latent_prefix) overlapVideoLatentT(prefix_frames) else 0;
+    const pin_a_prefix_t: u32 = if (have_latent_prefix) overlapAudioLatentT(prefix_frames) else 0;
+    const pin_v_suffix_t: u32 = if (have_latent_suffix) overlapVideoLatentT(suffix_frames) else 0;
+    const pin_a_suffix_t: u32 = if (have_latent_suffix) overlapAudioLatentT(suffix_frames) else 0;
+
+    var layout = try PackedLayout.initFull(allocator, te_len, shape.latent_t, lat_h, lat_w, shape.audio_t, anchors, shape.frame_count, ref_blocks, pin_v_prefix_t, pin_v_suffix_t, pin_a_prefix_t, pin_a_suffix_t);
     defer layout.deinit();
     // BORROWED from `enc`, which outlives the layout. Empty for a pure t2va
     // prompt; non-empty makes the text segment split into modality runs.
     layout.text_tags = enc.tags;
+    const mid_v_t: u32 = shape.latent_t - pin_v_prefix_t - pin_v_suffix_t;
+    const frame_rows_v: u32 = videoFrameRows(lat_h, lat_w);
+    if (req.edit_mask) |m| {
+        const all = try maskHoldTagsFromMask(allocator, m, s);
+        if (pin_v_prefix_t > 0 or pin_v_suffix_t > 0) {
+            const n_mid = mid_v_t * frame_rows_v;
+            layout.video_hold_tags = try allocator.alloc(u8, n_mid);
+            @memcpy(layout.video_hold_tags.?[0..n_mid], all[pin_v_prefix_t * frame_rows_v ..][0..n_mid]);
+            allocator.free(all);
+        } else {
+            layout.video_hold_tags = all;
+        }
+    }
 
     const n_video_rows: c_int = @intCast(shape.latent_t * (lat_h / PATCH_H) * (lat_w / PATCH_W));
     const n_audio_rows: c_int = @intCast(shape.audio_t * 2);
@@ -4537,18 +6327,233 @@ fn generateOne(
     defer _ = mlx.mlx_array_free(video_x);
     var audio_x = try randomNormal(&[_]c_int{ n_audio_rows, @intCast(req.geometry.dit.audio_latents_dim) }, req.seed +% 1, mlx.mlx_dtype.float32, s);
     defer _ = mlx.mlx_array_free(audio_x);
+    var carry_audio: ?mlx.mlx_array = null;
+    defer if (carry_audio) |c| {
+        _ = mlx.mlx_array_free(c);
+    };
+    var carry_video: ?mlx.mlx_array = null;
+    defer if (carry_video) |c| {
+        _ = mlx.mlx_array_free(c);
+    };
+    var refine_init_rows: ?mlx.mlx_array = null;
+    defer if (refine_init_rows) |x| {
+        _ = mlx.mlx_array_free(x);
+    };
+    var video_epsilon: ?mlx.mlx_array = null;
+    defer if (video_epsilon) |x| {
+        _ = mlx.mlx_array_free(x);
+    };
+    var audio_hold_init: ?mlx.mlx_array = null;
+    defer if (audio_hold_init) |c| {
+        _ = mlx.mlx_array_free(c);
+    };
+    if (req.audio_only) {
+        const iv = req.init_video_latent orelse return error.MissingVideoLatent;
+        const z = try patchifyVideo(iv, s);
+        defer _ = mlx.mlx_array_free(z);
+        _ = mlx.mlx_array_free(video_x);
+        video_x = try contig(z, s);
+        carry_video = try contig(video_x, s);
+        if (req.init_audio_latent) |ia| {
+            const arows = try audioLatentToRows(ia, s);
+            defer _ = mlx.mlx_array_free(arows);
+            audio_hold_init = try contig(arows, s);
+            const am = try mixInit(arows, audio_x, 1.0, s);
+            _ = mlx.mlx_array_free(audio_x);
+            audio_x = try restoreAudioHoldRanges(am, audio_hold_init.?, req.audio_holds, shape.audio_t, s);
+        }
+        if (req.audio_only_steps_snap_from) |from|
+            log.info("[minimax-h3] audio_only: 9-point audio schedule (steps snapped from {d} to {d})\n", .{ from, AUDIO_ONLY_STEPS })
+        else
+            log.info("[minimax-h3] audio_only: 9-point audio schedule (10 sigmas)\n", .{});
+    } else if (req.init_video_latent) |iv| {
+        const sigma0 = if (req.refine_sigmas) |rs| rs[0] else 1.0;
+        const z = try patchifyVideo(iv, s);
+        defer _ = mlx.mlx_array_free(z);
+        if (req.edit_mask) |m| {
+            video_epsilon = try contig(video_x, s);
+            refine_init_rows = try contig(z, s);
+            _ = mlx.mlx_array_free(video_x);
+            video_x = try maskedRefineVideoInit(refine_init_rows.?, video_epsilon.?, m, sigma0, req.mask_hold, shape.latent_t, lat_h, lat_w, s);
+        } else {
+            const mixed = try mixInit(z, video_x, sigma0, s);
+            _ = mlx.mlx_array_free(video_x);
+            video_x = mixed;
+        }
+        if (req.init_audio_latent) |ia| {
+            const arows = try audioLatentToRows(ia, s);
+            if (req.refine_audio) {
+                defer _ = mlx.mlx_array_free(arows);
+                const sa0 = timeShiftSigma(sigma0, req.shift_video, req.shift_audio);
+                const am = try mixInit(arows, audio_x, sa0, s);
+                _ = mlx.mlx_array_free(audio_x);
+                audio_x = am;
+            } else {
+                _ = mlx.mlx_array_free(audio_x);
+                audio_x = arows;
+            }
+        }
+        log.info("[minimax-h3] refine from latent_init sigma0 {d:.4} (audio {s})\n", .{
+            sigma0, if (req.refine_audio) "re-noised" else "carried",
+        });
+    }
+
+    var pin_video_prefix_rows: ?mlx.mlx_array = null;
+    defer if (pin_video_prefix_rows) |p| {
+        _ = mlx.mlx_array_free(p);
+    };
+    var pin_video_suffix_rows: ?mlx.mlx_array = null;
+    defer if (pin_video_suffix_rows) |p| {
+        _ = mlx.mlx_array_free(p);
+    };
+    var pin_audio_prefix_rows: ?mlx.mlx_array = null;
+    defer if (pin_audio_prefix_rows) |p| {
+        _ = mlx.mlx_array_free(p);
+    };
+    var pin_audio_suffix_rows: ?mlx.mlx_array = null;
+    defer if (pin_audio_suffix_rows) |p| {
+        _ = mlx.mlx_array_free(p);
+    };
+    const pin_v_prefix_row_n: c_int = if (have_latent_prefix) @intCast(pin_v_prefix_t * frame_rows_v) else 0;
+    const pin_v_suffix_row_n: c_int = if (have_latent_suffix) @intCast(pin_v_suffix_t * frame_rows_v) else 0;
+    const mask_row_off: c_int = pin_v_prefix_row_n;
+    const mask_row_n: c_int = n_video_rows - pin_v_prefix_row_n - pin_v_suffix_row_n;
+    var mask_step: ?mlx.mlx_array = null;
+    var init_step: ?mlx.mlx_array = null;
+    var eps_step: ?mlx.mlx_array = null;
+    var mask_step_owned: bool = false;
+    var init_step_owned: bool = false;
+    var eps_step_owned: bool = false;
+    defer {
+        if (mask_step_owned) {
+            if (mask_step) |x| _ = mlx.mlx_array_free(x);
+        }
+        if (init_step_owned) {
+            if (init_step) |x| _ = mlx.mlx_array_free(x);
+        }
+        if (eps_step_owned) {
+            if (eps_step) |x| _ = mlx.mlx_array_free(x);
+        }
+    }
+    if (req.edit_mask != null and refine_init_rows != null and video_epsilon != null) {
+        if (pin_v_prefix_t > 0 or pin_v_suffix_t > 0) {
+            mask_step = try sliceMaskT(req.edit_mask.?, pin_v_prefix_t, mid_v_t, s);
+            init_step = try slicePackedVideoRowsT(refine_init_rows.?, pin_v_prefix_t, mid_v_t, lat_h, lat_w, s);
+            eps_step = try slicePackedVideoRowsT(video_epsilon.?, pin_v_prefix_t, mid_v_t, lat_h, lat_w, s);
+            mask_step_owned = true;
+            init_step_owned = true;
+            eps_step_owned = true;
+        } else {
+            mask_step = req.edit_mask;
+            init_step = refine_init_rows;
+            eps_step = video_epsilon;
+        }
+    }
+    if (have_latent_prefix) {
+        const pv = req.chain_prefix_video_latent.?;
+        const pv_t: c_int = @intCast(mlx.getShape(pv)[2]);
+        const tail_v = try sliceLatentTRange(pv, pv_t - @as(c_int, @intCast(pin_v_prefix_t)), pv_t, s);
+        defer _ = mlx.mlx_array_free(tail_v);
+        const prow = try patchifyVideo(tail_v, s);
+        defer _ = mlx.mlx_array_free(prow);
+        pin_video_prefix_rows = try contig(prow, s);
+
+        const pa = req.chain_prefix_audio_latent.?;
+        const pa_t: c_int = @intCast(mlx.getShape(pa)[3]);
+        const tail_a = try sliceAudioLatentT(pa, pa_t - @as(c_int, @intCast(pin_a_prefix_t)), pa_t, s);
+        defer _ = mlx.mlx_array_free(tail_a);
+        const arows = try audioLatentToRows(tail_a, s);
+        defer _ = mlx.mlx_array_free(arows);
+        pin_audio_prefix_rows = try contig(arows, s);
+        writePinTrace(tail_v, tail_a, s);
+    }
+    if (have_latent_suffix) {
+        const sv = req.chain_suffix_video_latent.?;
+        const head_v = try sliceLatentTRange(sv, 0, @intCast(pin_v_suffix_t), s);
+        defer _ = mlx.mlx_array_free(head_v);
+        const srow = try patchifyVideo(head_v, s);
+        defer _ = mlx.mlx_array_free(srow);
+        pin_video_suffix_rows = try contig(srow, s);
+
+        const sa = req.chain_suffix_audio_latent.?;
+        const head_a = try sliceAudioLatentT(sa, 0, @intCast(pin_a_suffix_t), s);
+        defer _ = mlx.mlx_array_free(head_a);
+        const arows = try audioLatentToRows(head_a, s);
+        defer _ = mlx.mlx_array_free(arows);
+        pin_audio_suffix_rows = try contig(arows, s);
+    }
+    const frame_rows_u: u32 = (lat_h / PATCH_H) * (lat_w / PATCH_W);
+    if (req.latent_pin_noise > 0) {
+        const pin_noise_v = try randomNormal(&[_]c_int{ pin_v_prefix_row_n + pin_v_suffix_row_n, vpatch }, req.seed +% 17, mlx.mlx_dtype.float32, s);
+        defer _ = mlx.mlx_array_free(pin_noise_v);
+        const pin_noise_a = try randomNormal(
+            &[_]c_int{ @intCast((pin_a_prefix_t + pin_a_suffix_t) * 2), @intCast(req.geometry.dit.audio_latents_dim) },
+            req.seed +% 18,
+            mlx.mlx_dtype.float32,
+            s,
+        );
+        defer _ = mlx.mlx_array_free(pin_noise_a);
+        var v_off: c_int = 0;
+        if (pin_video_prefix_rows) |*p| {
+            const n = try sliceRows(pin_noise_v, v_off, v_off + pin_v_prefix_row_n, s);
+            defer _ = mlx.mlx_array_free(n);
+            p.* = try blendPinRowsWithNoise(allocator, p.*, n, .prefix, pin_v_prefix_t, frame_rows_u, .video_spatial, req.latent_pin_noise, s);
+            v_off += pin_v_prefix_row_n;
+        }
+        if (pin_video_suffix_rows) |*p| {
+            const n = try sliceRows(pin_noise_v, v_off, v_off + pin_v_suffix_row_n, s);
+            defer _ = mlx.mlx_array_free(n);
+            p.* = try blendPinRowsWithNoise(allocator, p.*, n, .suffix, pin_v_suffix_t, frame_rows_u, .video_spatial, req.latent_pin_noise, s);
+        }
+        var a_off: c_int = 0;
+        if (pin_audio_prefix_rows) |*p| {
+            const n = try sliceRows(pin_noise_a, a_off, a_off + @as(c_int, @intCast(pin_a_prefix_t * 2)), s);
+            defer _ = mlx.mlx_array_free(n);
+            p.* = try blendPinRowsWithNoise(allocator, p.*, n, .prefix, pin_a_prefix_t, 2, .audio_packed, req.latent_pin_noise, s);
+            a_off += @intCast(pin_a_prefix_t * 2);
+        }
+        if (pin_audio_suffix_rows) |*p| {
+            const n = try sliceRows(pin_noise_a, a_off, a_off + @as(c_int, @intCast(pin_a_suffix_t * 2)), s);
+            defer _ = mlx.mlx_array_free(n);
+            p.* = try blendPinRowsWithNoise(allocator, p.*, n, .suffix, pin_a_suffix_t, 2, .audio_packed, req.latent_pin_noise, s);
+        }
+    }
+    if (have_latent_prefix or have_latent_suffix) {
+        if (have_latent_prefix and req.latent_prefix_from_step == 0) {
+            video_x = try prependPinnedRows(video_x, pin_video_prefix_rows.?, pin_v_prefix_row_n, s);
+        }
+        if (have_latent_suffix and req.latent_suffix_from_step == 0) {
+            video_x = try appendPinnedRows(video_x, pin_video_suffix_rows.?, pin_v_suffix_row_n, s);
+        }
+        audio_x = try spliceAudioPinLayout(
+            audio_x,
+            if (have_latent_prefix and req.latent_prefix_from_step == 0) pin_audio_prefix_rows else null,
+            pin_a_prefix_t,
+            if (have_latent_suffix and req.latent_suffix_from_step == 0) pin_audio_suffix_rows else null,
+            pin_a_suffix_t,
+            shape.audio_t,
+            s,
+        );
+    }
+    // Captured AFTER the pin splice: every step restores it whole, so it carries the packed pin layout.
+    if (req.init_audio_latent != null and !req.refine_audio and !req.audio_only) carry_audio = try contig(audio_x, s);
 
     const max_t: f64 = if (req.pdd) |p| p.max_t else 1.0;
     const two_time = req.geometry.two_time != null;
     // Few-step samplers integrate the audio stream on its exact mapped clock (`audioStepFactor`).
-    const distilled = req.turbo or req.pdd != null or two_time;
-    const sigmas = if (req.pdd) |*p|
+    const distilled = (req.turbo or req.pdd != null or two_time) and !req.audio_only;
+    const sigmas = if (req.audio_only)
+        try audioOnlySigmas(allocator)
+    else if (req.refine_sigmas) |rs|
+        try allocator.dupe(f64, rs)
+    else if (req.pdd) |*p|
         try p.sigmas(allocator, req.shift_video)
     else if (req.geometry.two_time) |*tt|
         try gridSchedule(allocator, tt.grid(req.steps) orelse return error.TwoTimeStepsUntrained, req.shift_video)
     else
         try sigmaSchedule(allocator, req.steps, req.shift_video);
     defer allocator.free(sigmas);
+    const n_steps: u32 = @intCast(sigmas.len - 1);
     if (req.pdd) |p| log.info("[minimax-h3] PDD student: {d} fused blocks over {d} heads, max_t {d}\n", .{ p.steps(), p.grid, p.max_t });
     if (two_time) log.info("[minimax-h3] two-time DiT: {d} steps on its trained grid, gate {d}\n", .{ req.steps, req.geometry.dit.two_time_gate });
     // A PDD student starts at its first node's noise level, max_t on both clocks.
@@ -4615,7 +6620,10 @@ fn generateOne(
             r.bytes = req.resident_bytes;
             break :rb &r.dit.?;
         } else lb: {
-            model_local = try loadDit(allocator, paths.dit, req.geometry.dit, dt, s);
+            model_local = if (req.dit_streaming)
+                try loadDitStreaming(allocator, paths.dit, req.geometry.dit, dt, s)
+            else
+                try loadDit(allocator, paths.dit, req.geometry.dit, dt, s);
             break :lb &model_local.?;
         };
         if (req.resident) |r| {
@@ -4633,7 +6641,7 @@ fn generateOne(
         // precomputeAdaln. Default ON: it is what keeps the DiT residency at
         // ~22 GB instead of ~35 on the 8-bit pack.
         if (req.resident == null) {
-            const ts = try collectScheduleTs(allocator, &layout, sigmas[0 .. req.steps + 1], req.shift_video, req.shift_audio, .{ .max_t = max_t }, two_time);
+            const ts = try collectScheduleTs(allocator, &layout, sigmas, req.shift_video, req.shift_audio, .{ .max_t = max_t }, two_time, req.audio_only);
             defer allocator.free(ts);
             try model.precomputeAdaln(ts, s);
             log.info("[minimax-h3] adaln precomputed for {d} timesteps; 13B modulation weights released\n", .{ts.len});
@@ -4690,6 +6698,25 @@ fn generateOne(
         }
         model.vsa = if (vsa_plan) |*p| p else null;
         defer model.vsa = null;
+
+        var tr_plan_owned: ?tr_mod.Plan = null;
+        if (req.token_reduction) {
+            // Defensive: the reduced domain restores at block 40 on the first half of the
+            // schedule. A shorter stack would leave the block loop reduced and hand the final
+            // heads the wrong layout, so it is refused here too, not only in the request gate.
+            if (model.blocks.len <= tr_mod.MIN_STACK_BLOCKS) return error.TokenReductionDepth;
+            if (model.split != null) return error.TokenReductionWithSplit;
+            if (vsa_plan != null) return error.TokenReductionWithVsa;
+            const lin = layout.tokenReductionLayoutInput() orelse return error.TokenReductionLayout;
+            tr_plan_owned = (try tr_mod.planFromLayout(allocator, lin)) orelse return error.TokenReductionLayout;
+        }
+        defer if (tr_plan_owned) |*pl| pl.deinit(allocator);
+        model.tr_plan = if (tr_plan_owned) |*pl| pl else null;
+        defer model.tr_plan = null;
+        if (tr_plan_owned) |pl| {
+            log.info("[minimax-h3] token_reduction plan rows={d}->{d}\n", .{ pl.full_rows, pl.reduced_rows });
+        }
+
         var bcast_reused: u32 = 0;
 
         // ── step cache (TeaCache-style velocity reuse, OPT-IN) ──
@@ -4723,7 +6750,8 @@ fn generateOne(
             }
         }
 
-        for (start_step..req.steps) |i| {
+        const audio_only_hold_v = 1.0 - VISUAL_COND_TIMESTEP;
+        for (start_step..n_steps) |i| {
             model.ablate = switch (abl_mode) {
                 .off => .none,
                 .ladder => ladderArmForStep(i),
@@ -4732,11 +6760,17 @@ fn generateOne(
             var step_timer = LapClock.init(io);
             const sigma = sigmas[i];
             const dsigma = sigmas[i + 1] - sigmas[i];
+            const sigma_v_plan = if (req.audio_only) audio_only_hold_v else sigma;
+            const direct_audio = if (req.audio_only) sigma else null;
+            const unit_v = if (req.audio_only)
+                timeShiftSigma(sigma, SIGMA_SHIFT_AUDIO, SIGMA_SHIFT_VIDEO) / max_t
+            else
+                sigma / max_t;
 
             // Step-cache gate: the relative input move this step would make
             // with the CACHED velocity is known without any forward.
             var sc_skip = false;
-            if (sc_thresh > 0 and sc_v_video != null and i >= stepCacheWarmup(req.steps) and i + 1 < req.steps and sc_consec < 2) {
+            if (sc_thresh > 0 and sc_v_video != null and i >= stepCacheWarmup(n_steps) and i + 1 < n_steps and sc_consec < 2) {
                 const vmag = try meanAbs(sc_v_video.?, s);
                 const xmag = try meanAbs(video_x, s);
                 const rel = @abs(dsigma) * @as(f64, vmag) / @max(@as(f64, xmag), 1e-8);
@@ -4753,30 +6787,87 @@ fn generateOne(
                 const nv = try addA(video_x, stepv, s);
                 _ = mlx.mlx_array_free(video_x);
                 video_x = nv;
-                const askip = cachedAudioAdvance(distilled, sc_a_slope, sigma, sigmas[i + 1], max_t, req.shift_video, req.shift_audio);
-                const da = try scalarLike(@floatCast(askip), sc_a.?, s);
-                defer _ = mlx.mlx_array_free(da);
-                const stepa = try mulA(sc_a.?, da, s);
-                defer _ = mlx.mlx_array_free(stepa);
-                const na = try addA(audio_x, stepa, s);
-                _ = mlx.mlx_array_free(audio_x);
-                audio_x = na;
+                const audio_carry_step = carry_audio != null and audioRefineCarryOk(@intCast(i), have_latent_prefix, have_latent_suffix, req.latent_prefix_from_step, req.latent_suffix_from_step);
+                if (audio_carry_step) {
+                    _ = mlx.mlx_array_free(audio_x);
+                    audio_x = try contig(carry_audio.?, s);
+                } else {
+                    const dsigma_a = sigmas[i + 1] - sigmas[i];
+                    const askip = if (req.audio_only)
+                        dsigma_a / timeShiftSlope(unit_v, req.shift_video, req.shift_audio)
+                    else
+                        cachedAudioAdvance(distilled, sc_a_slope, sigma, sigmas[i + 1], max_t, req.shift_video, req.shift_audio);
+                    const da = try scalarLike(@floatCast(askip), sc_a.?, s);
+                    defer _ = mlx.mlx_array_free(da);
+                    const stepa = try mulA(sc_a.?, da, s);
+                    defer _ = mlx.mlx_array_free(stepa);
+                    const na = try addA(audio_x, stepa, s);
+                    _ = mlx.mlx_array_free(audio_x);
+                    audio_x = na;
+                }
+                if (mask_step != null and init_step != null and eps_step != null) {
+                    const next_sigma = sigmas[i + 1];
+                    const at_clean = @abs(next_sigma) < 1e-6;
+                    video_x = try restoreMaskedVideoWindow(
+                        video_x,
+                        mask_row_off,
+                        mask_row_n,
+                        init_step.?,
+                        eps_step.?,
+                        mask_step.?,
+                        next_sigma,
+                        req.mask_hold,
+                        at_clean,
+                        mid_v_t,
+                        lat_h,
+                        lat_w,
+                        s,
+                    );
+                }
+                if (carry_video) |cv| {
+                    _ = mlx.mlx_array_free(video_x);
+                    video_x = try contig(cv, s);
+                }
+                const pinned = try restorePinnedLatentStep(
+                    video_x,
+                    audio_x,
+                    @intCast(i),
+                    pin_video_prefix_rows,
+                    pin_video_suffix_rows,
+                    pin_v_prefix_row_n,
+                    pin_v_suffix_row_n,
+                    pin_audio_prefix_rows,
+                    pin_audio_suffix_rows,
+                    pin_a_prefix_t,
+                    pin_a_suffix_t,
+                    shape.audio_t,
+                    req.latent_prefix_from_step,
+                    req.latent_suffix_from_step,
+                    s,
+                );
+                video_x = pinned[0];
+                audio_x = pinned[1];
+                if (carry_audio == null) {
+                    if (audio_hold_init) |ah| {
+                        audio_x = try restoreAudioHoldRanges(audio_x, ah, req.audio_holds, shape.audio_t, s);
+                    }
+                }
                 try mlx.check(mlx.mlx_array_eval(video_x));
                 try mlx.check(mlx.mlx_array_eval(audio_x));
                 sc_consec += 1;
                 sc_skipped += 1;
                 if (progress) |p| {
                     if (p.boundary()) return error.Cancelled;
-                    p.emit("Generating", @intCast(i + 1), req.steps);
+                    p.emit("Generating", @intCast(i + 1), n_steps);
                 }
-                log.info("[minimax-h3] step {d}/{d} sigma {d:.4} (cached velocity, {d} ms)\n", .{ i + 1, req.steps, sigma, step_timer.lapMs() });
+                log.info("[minimax-h3] step {d}/{d} sigma {d:.4} (cached velocity, {d} ms)\n", .{ i + 1, n_steps, sigma, step_timer.lapMs() });
                 continue;
             }
             const clock: StepClock = .{ .max_t = max_t, .endpoint = if (two_time) sigmas[i + 1] else null };
             var plan = if (model.adaln_tables) |tt|
-                try buildTimestepPlanGlobal(allocator, &layout, sigma, req.shift_video, req.shift_audio, clock, tt.ts)
+                try buildTimestepPlanGlobal(allocator, &layout, sigma_v_plan, req.shift_video, req.shift_audio, clock, tt.ts, direct_audio)
             else
-                try buildTimestepPlan(allocator, &layout, sigma, req.shift_video, req.shift_audio, clock);
+                try buildTimestepPlan(allocator, &layout, sigma_v_plan, req.shift_video, req.shift_audio, clock, direct_audio);
             defer plan.deinit();
 
             // The forward consumes EVERY video-stream row in packed order:
@@ -4800,14 +6891,14 @@ fn generateOne(
                 _ = mlx.mlx_array_free(audio_in);
             };
 
-            // The first step run fills the broadcast cache, whatever step it is.
-            const refresh = attnBroadcastRefresh(i, req.steps, bcast_k, sc_consec > 0) or i == start_step;
+            const refresh = attnBroadcastRefresh(i, n_steps, bcast_k, sc_consec > 0) or i == start_step;
             if (attn_bcast != null and !refresh) bcast_reused += 1;
             var fused: ?Model.Heads = if (req.pdd) |*p| try model.pddHeads(p, @intCast(i), req.shift_video, req.shift_audio, s) else null;
             defer if (fused) |*f| f.deinit();
             // The shift maps read the unit clock; max_t scales the noise levels.
-            const unit = sigma / max_t;
-            var out = try model.forward(&layout, &plan, refined, video_in, audio_in, rope, fused orelse model.ownHeads(), timeShiftSlope(unit, req.shift_video, req.shift_audio), if (attn_bcast) |*ab| ab else null, refresh, s);
+            model.tr_denoise = if (req.token_reduction) .{ .step = @intCast(i), .steps = n_steps } else null;
+            var out = try model.forward(&layout, &plan, refined, video_in, audio_in, rope, fused orelse model.ownHeads(), timeShiftSlope(unit_v, req.shift_video, req.shift_audio), if (attn_bcast) |*ab| ab else null, refresh, s);
+            model.tr_denoise = null;
             defer out.deinit();
 
             // Per-step JPEG from predicted clean x0 = x - σ·v, using the
@@ -4815,7 +6906,7 @@ fn generateOne(
             // above without a preview. A failed JPEG never fails the job.
             if (progress) |p| {
                 if (p.boundary()) return error.Cancelled;
-                tryEmitH3Preview(p, allocator, "Generating", @intCast(i + 1), req.steps, video_x, out.video, sigma, shape.latent_t, lat_h, lat_w, preview_first_frame, s);
+                tryEmitH3Preview(p, allocator, "Generating", @intCast(i + 1), n_steps, video_x, out.video, sigma, shape.latent_t, lat_h, lat_w, preview_first_frame, s);
             }
 
             // Euler on the flat ODE: x += model_output * dsigma. The audio
@@ -4832,13 +6923,71 @@ fn generateOne(
             _ = mlx.mlx_array_free(video_x);
             video_x = nv;
 
-            const da = try scalarLike(@floatCast(max_t * audioStepFactor(distilled, unit, sigmas[i + 1] / max_t, req.shift_video, req.shift_audio)), out.audio, s);
-            defer _ = mlx.mlx_array_free(da);
-            const stepa = try mulA(out.audio, da, s);
-            defer _ = mlx.mlx_array_free(stepa);
-            const na = try addA(audio_x, stepa, s);
-            _ = mlx.mlx_array_free(audio_x);
-            audio_x = na;
+            const audio_carry_step = carry_audio != null and audioRefineCarryOk(@intCast(i), have_latent_prefix, have_latent_suffix, req.latent_prefix_from_step, req.latent_suffix_from_step);
+            if (audio_carry_step) {
+                _ = mlx.mlx_array_free(audio_x);
+                audio_x = try contig(carry_audio.?, s);
+            } else {
+                const dsigma_a = sigmas[i + 1] - sigmas[i];
+                const da_mul = if (req.audio_only)
+                    dsigma_a / timeShiftSlope(unit_v, req.shift_video, req.shift_audio)
+                else
+                    max_t * audioStepFactor(distilled, unit_v, sigmas[i + 1] / max_t, req.shift_video, req.shift_audio);
+                const da = try scalarLike(@floatCast(da_mul), out.audio, s);
+                defer _ = mlx.mlx_array_free(da);
+                const stepa = try mulA(out.audio, da, s);
+                defer _ = mlx.mlx_array_free(stepa);
+                const na = try addA(audio_x, stepa, s);
+                _ = mlx.mlx_array_free(audio_x);
+                audio_x = na;
+            }
+            if (mask_step != null and init_step != null and eps_step != null) {
+                const next_sigma = sigmas[i + 1];
+                const at_clean = @abs(next_sigma) < 1e-6;
+                video_x = try restoreMaskedVideoWindow(
+                    video_x,
+                    mask_row_off,
+                    mask_row_n,
+                    init_step.?,
+                    eps_step.?,
+                    mask_step.?,
+                    next_sigma,
+                    req.mask_hold,
+                    at_clean,
+                    mid_v_t,
+                    lat_h,
+                    lat_w,
+                    s,
+                );
+            }
+            if (carry_video) |cv| {
+                _ = mlx.mlx_array_free(video_x);
+                video_x = try contig(cv, s);
+            }
+            const pinned = try restorePinnedLatentStep(
+                video_x,
+                audio_x,
+                @intCast(i),
+                pin_video_prefix_rows,
+                pin_video_suffix_rows,
+                pin_v_prefix_row_n,
+                pin_v_suffix_row_n,
+                pin_audio_prefix_rows,
+                pin_audio_suffix_rows,
+                pin_a_prefix_t,
+                pin_a_suffix_t,
+                shape.audio_t,
+                req.latent_prefix_from_step,
+                req.latent_suffix_from_step,
+                s,
+            );
+            video_x = pinned[0];
+            audio_x = pinned[1];
+            if (carry_audio == null) {
+                if (audio_hold_init) |ah| {
+                    audio_x = try restoreAudioHoldRanges(audio_x, ah, req.audio_holds, shape.audio_t, s);
+                }
+            }
 
             if (sc_thresh > 0) {
                 const slope_f = cachedAudioSlope(sigma, max_t, req.shift_video, req.shift_audio);
@@ -4866,13 +7015,14 @@ fn generateOne(
             if (std.meta.activeTag(abl_mode) != .off) {
                 log.info("[h3-prof] arm={s} step={d} ms={d}\n", .{ @tagName(model.ablate), i, step_ms });
             } else {
-                log.info("[minimax-h3] step {d}/{d} sigma {d:.4} ({d} ms)\n", .{ i + 1, req.steps, sigma, step_ms });
+                log.info("[minimax-h3] step {d}/{d} sigma {d:.4} ({d} ms)\n", .{ i + 1, n_steps, sigma, step_ms });
             }
         }
         if (sc_skipped > 0)
-            log.info("[minimax-h3] step-cache reused velocity on {d}/{d} steps (thresh {d:.3})\n", .{ sc_skipped, req.steps, sc_thresh });
+            log.info("[minimax-h3] step-cache reused velocity on {d}/{d} steps (thresh {d:.3})\n", .{ sc_skipped, n_steps, sc_thresh });
+        if (model.dit_streamer) |st| st.logDenoiseStats();
         if (bcast_reused > 0)
-            log.info("[minimax-h3] attn-broadcast reused attention on {d}/{d} steps (k={d})\n", .{ bcast_reused, req.steps, bcast_k });
+            log.info("[minimax-h3] attn-broadcast reused attention on {d}/{d} steps (k={d})\n", .{ bcast_reused, n_steps, bcast_k });
     }
     _ = mlx.mlx_clear_cache();
     log.info("[minimax-h3] sampling done in {d} ms, DiT released\n", .{phase_timer.lapMs()});
@@ -4880,22 +7030,44 @@ fn generateOne(
     // ── 4. VAE decode ──
     // Unpatchify the video rows back to a latent volume: rows are
     // (t, h/2, w/2) major with C*2*2 per row.
-    const zlat = try unpatchifyVideoRows(video_x, shape.latent_t, lat_h, lat_w, s);
-    defer _ = mlx.mlx_array_free(zlat);
+    const decode_v = try videoRowsForDecode(video_x, pin_v_prefix_row_n, pin_v_suffix_row_n, req.latent_prefix_output, req.latent_suffix_output, s);
+    defer {
+        if (decode_v.ctx != video_x.ctx) _ = mlx.mlx_array_free(decode_v);
+    }
+    const out_v_t = outputVideoLatentT(shape.latent_t, pin_v_prefix_t, pin_v_suffix_t, req.latent_prefix_output, req.latent_suffix_output);
+    const zlat = try unpatchifyVideoRows(decode_v, out_v_t, lat_h, lat_w, s);
+    errdefer _ = mlx.mlx_array_free(zlat);
 
     if (progress) |p| p.emit("Decoding video", req.steps, req.steps);
     _ = phase_timer.lapMs();
     var vw = try model_mod.loadWeightsSingleFile(allocator, paths.vae);
-    defer vw.deinit();
+    var vw_live = true;
+    defer if (vw_live) vw.deinit();
     var dec = try vae_mod.Decoder.load(allocator, &vw, req.geometry.vae, dt, s);
     defer dec.deinit();
+    // Same as the encoder: materialize the decoder's copies while the map is open, then drop the whole-file
+    // map. Left to the function's exit, the map doubles the decode pass's residency for the whole decode.
+    try mlx.evalFields(dec);
+    vw.deinit();
+    vw_live = false;
     const pixels = try vae_mod.decode(&dec, zlat, allocator, s);
     errdefer _ = mlx.mlx_array_free(pixels);
     try mlx.check(mlx.mlx_array_eval(pixels));
     _ = mlx.mlx_clear_cache();
     log.info("[minimax-h3] video decoded in {d} ms (load+decode)\n", .{phase_timer.lapMs()});
 
-    const audio_latent = try audioRowsToLatent(audio_x, shape.audio_t, s);
+    const out_a_t = outputAudioLatentT(shape.audio_t, pin_a_prefix_t, pin_a_suffix_t, req.latent_prefix_output, req.latent_suffix_output);
+    if (have_latent_prefix or have_latent_suffix) {
+        if (!req.latent_prefix_output or !req.latent_suffix_output) {
+            audio_x = try packedAudioRowsForDecode(audio_x, pin_a_prefix_t, pin_a_suffix_t, shape.audio_t, req.latent_prefix_output, req.latent_suffix_output, s);
+            const lay_pre = if (req.latent_prefix_output) pin_a_prefix_t else 0;
+            const lay_suf = if (req.latent_suffix_output) pin_a_suffix_t else 0;
+            audio_x = try audioLayoutToChannelMajor(audio_x, out_a_t, lay_pre, lay_suf, s);
+        } else {
+            audio_x = try audioLayoutToChannelMajor(audio_x, shape.audio_t, pin_a_prefix_t, pin_a_suffix_t, s);
+        }
+    }
+    const audio_latent = try audioRowsToLatent(audio_x, out_a_t, s);
     errdefer _ = mlx.mlx_array_free(audio_latent);
 
     // ── 5. audio VAE (optional) ──
@@ -4915,6 +7087,7 @@ fn generateOne(
     return .{
         .pixels = pixels,
         .audio_latent = audio_latent,
+        .video_latent = zlat,
         .audio = audio_wave,
         .frame_count = @intCast(pshape[2]),
         .height = @intCast(pshape[3]),
@@ -4923,12 +7096,6 @@ fn generateOne(
 }
 
 // ── Chained windows ─────────────────────────────────────────────────────────
-
-/// Unique frames a chained clip delivers: each seam drops the duplicate frame
-/// (window N+1's frame 0 reproduces its conditioning keyframe).
-pub fn chainDeliveredFrames(windows: u32, window_frames: u32) u32 {
-    return windows *| window_frames -| (windows - 1);
-}
 
 /// One video frame of audio — the cross-fade width at each seam.
 pub const CHAIN_OVERLAP_SAMPLES: usize = audio_mod.SAMPLE_RATE / FPS;
@@ -4982,6 +7149,58 @@ pub fn crossfadeJoin(allocator: std.mem.Allocator, segs: []const []const f32, ov
 /// Stereo [2, L] waves -> one [2, L_total] f32 array joined per channel with
 /// `crossfadeJoin`. Waves are pulled to the host (the PCM writer does the same
 /// pull later; a seam is a few thousand samples of scalar math).
+/// Butt-join stereo waves, dropping `trim_samples` from the start of every
+/// segment after the first (latent-prefix chain seams).
+fn joinWavesTrim(allocator: std.mem.Allocator, waves: []const mlx.mlx_array, trim_samples: usize, s: S) !mlx.mlx_array {
+    var planes = try allocator.alloc([]f32, waves.len);
+    var built: usize = 0;
+    defer {
+        for (planes[0..built]) |p| allocator.free(p);
+        allocator.free(planes);
+    }
+    var lens = try allocator.alloc(usize, waves.len);
+    defer allocator.free(lens);
+    for (waves, 0..) |wv, i| {
+        const c = try contig(wv, s);
+        defer _ = mlx.mlx_array_free(c);
+        const f = try astype(c, mlx.mlx_dtype.float32, s);
+        defer _ = mlx.mlx_array_free(f);
+        try mlx.check(mlx.mlx_array_eval(f));
+        const n: usize = @intCast(mlx.mlx_array_size(f));
+        const raw = mlx.mlx_array_data_float32(f) orelse return error.NoAudioData;
+        planes[i] = try allocator.dupe(f32, raw[0..n]);
+        built += 1;
+        lens[i] = n / 2;
+    }
+    var ch_out: [2][]f32 = undefined;
+    var ch_built: usize = 0;
+    defer for (ch_out[0..ch_built]) |p| allocator.free(p);
+    for (0..2) |ch| {
+        var total: usize = 0;
+        for (lens, 0..) |seg_len, i| {
+            const drop = if (i == 0) 0 else @min(trim_samples, seg_len);
+            total += seg_len - drop;
+        }
+        ch_out[ch] = try allocator.alloc(f32, total);
+        var pos: usize = 0;
+        for (planes, 0..) |p, i| {
+            const seg = p[ch * lens[i] .. (ch + 1) * lens[i]];
+            const drop = if (i == 0) 0 else @min(trim_samples, seg.len);
+            @memcpy(ch_out[ch][pos .. pos + seg.len - drop], seg[drop..]);
+            pos += seg.len - drop;
+        }
+        ch_built += 1;
+    }
+    const lt = ch_out[0].len;
+    std.debug.assert(ch_out[1].len == lt);
+    const buf = try allocator.alloc(f32, 2 * lt);
+    defer allocator.free(buf);
+    @memcpy(buf[0..lt], ch_out[0]);
+    @memcpy(buf[lt..], ch_out[1]);
+    const shp = [_]c_int{ 2, @intCast(lt) };
+    return mlx.mlx_array_new_data(buf.ptr, &shp, 2, mlx.mlx_dtype.float32);
+}
+
 fn joinWavesCrossfade(allocator: std.mem.Allocator, waves: []const mlx.mlx_array, overlap: usize, s: S) !mlx.mlx_array {
     var planes = try allocator.alloc([]f32, waves.len);
     var built: usize = 0;
@@ -5086,6 +7305,9 @@ fn generateChain(
     // this by name, the engine refuses to silently produce it.
     if (req.refs.len > 0) return error.ChainWithRefs;
 
+    const latent_chain = req.latent_prefix_frames > 0;
+    const join_drop_frames: c_int = if (latent_chain) @intCast(req.latent_prefix_frames) else 1;
+
     var user_first: ?Keyframe = null;
     var user_last: ?Keyframe = null;
     for (req.keyframes) |kf| switch (kf.anchor) {
@@ -5105,11 +7327,23 @@ fn generateChain(
     }
     var have_audio = true;
     var final_latent: ?mlx.mlx_array = null;
+    var final_video_latent: ?mlx.mlx_array = null;
     errdefer if (final_latent) |x| {
+        _ = mlx.mlx_array_free(x);
+    };
+    errdefer if (final_video_latent) |x| {
         _ = mlx.mlx_array_free(x);
     };
     var prev_last: ?mlx.mlx_array = null;
     defer if (prev_last) |x| {
+        _ = mlx.mlx_array_free(x);
+    };
+    var prev_vlat: ?mlx.mlx_array = null;
+    defer if (prev_vlat) |x| {
+        _ = mlx.mlx_array_free(x);
+    };
+    var prev_alat: ?mlx.mlx_array = null;
+    defer if (prev_alat) |x| {
         _ = mlx.mlx_array_free(x);
     };
     var out_w: u32 = 0;
@@ -5123,7 +7357,7 @@ fn generateChain(
                 kfs[nk] = kf;
                 nk += 1;
             }
-        } else {
+        } else if (!latent_chain) {
             kfs[nk] = .{ .anchor = .first, .pixels = prev_last.? };
             nk += 1;
         }
@@ -5141,6 +7375,25 @@ fn generateChain(
         // seed+1 (video/audio).
         wreq.seed = req.seed +% 2 * @as(u64, @intCast(w));
         wreq.keyframes = kfs[0..nk];
+        // Prefix pin per window: the in-memory continuation for w > 0; a
+        // file-seeded head (sidecar path with a chain) lands on window 0.
+        if (latent_chain and w > 0) {
+            wreq.chain_prefix_video_latent = prev_vlat;
+            wreq.chain_prefix_audio_latent = prev_alat;
+        } else if (w == 0 and req.chain_prefix_video_latent != null) {
+            wreq.chain_prefix_video_latent = req.chain_prefix_video_latent;
+            wreq.chain_prefix_audio_latent = req.chain_prefix_audio_latent;
+        } else {
+            wreq.chain_prefix_video_latent = null;
+            wreq.chain_prefix_audio_latent = null;
+        }
+        // Suffix pins are a final-window-only concern: `var wreq = req` would
+        // otherwise carry the file-seeded head pin into every window.
+        if (w != n - 1) {
+            wreq.chain_suffix_video_latent = null;
+            wreq.chain_suffix_audio_latent = null;
+            wreq.latent_suffix_frames = 0;
+        }
 
         var cp: ChainProgress = undefined;
         var wprog: ?gen_sse.Progress = null;
@@ -5163,29 +7416,38 @@ fn generateChain(
             waves.append(allocator, wave) catch |e| {
                 _ = mlx.mlx_array_free(wave);
                 _ = mlx.mlx_array_free(res.audio_latent);
+                if (res.video_latent) |zv| _ = mlx.mlx_array_free(zv);
                 return e;
             };
         } else have_audio = false;
         if (w == n - 1) {
             final_latent = res.audio_latent;
+            final_video_latent = res.video_latent;
         } else {
-            _ = mlx.mlx_array_free(res.audio_latent);
+            if (prev_alat) |x| _ = mlx.mlx_array_free(x);
+            prev_alat = res.audio_latent;
+            if (res.video_latent) |zv| {
+                if (prev_vlat) |x| _ = mlx.mlx_array_free(x);
+                prev_vlat = zv;
+            }
+            if (w == 0) {
+                if (prev_vlat) |zv| {
+                    if (prev_alat) |za| writeNamedSidecar("window0.safetensors", zv, za, s);
+                }
+            }
         }
 
-        if (w + 1 < n) {
+        if (!latent_chain and w + 1 < n) {
             if (prev_last) |x| _ = mlx.mlx_array_free(x);
             prev_last = try sliceFrames(rp.?, rframes - 1, rframes, s);
             try mlx.check(mlx.mlx_array_eval(prev_last.?));
         }
-        // Drop the duplicate join frame: window w>0's frame 0 reproduces the
-        // keyframe that conditioned it, which the previous window already
-        // delivered as its last frame.
         const seg = if (w == 0) blk: {
             const p = rp.?;
             rp = null;
             break :blk p;
         } else blk: {
-            const sl = try sliceFrames(rp.?, 1, rframes, s);
+            const sl = try sliceFrames(rp.?, join_drop_frames, rframes, s);
             errdefer _ = mlx.mlx_array_free(sl);
             try mlx.check(mlx.mlx_array_eval(sl));
             _ = mlx.mlx_array_free(rp.?);
@@ -5197,7 +7459,8 @@ fn generateChain(
             return e;
         };
         _ = mlx.mlx_clear_cache();
-        log.info("[minimax-h3] chain window {d}/{d} done ({d} frames{s})\n", .{ w + 1, n, res.frame_count, if (w > 0) " — join frame dropped" else "" });
+        const join_note = if (w == 0) "" else if (latent_chain) " — overlap frames dropped" else " — join frame dropped";
+        log.info("[minimax-h3] chain window {d}/{d} done ({d} frames{s})\n", .{ w + 1, n, res.frame_count, join_note });
     }
 
     const joined = blk: {
@@ -5214,7 +7477,11 @@ fn generateChain(
 
     var audio_joined: ?mlx.mlx_array = null;
     if (have_audio and waves.items.len == n) {
-        audio_joined = try joinWavesCrossfade(allocator, waves.items, CHAIN_OVERLAP_SAMPLES, s);
+        if (latent_chain) {
+            audio_joined = try joinWavesTrim(allocator, waves.items, chainOverlapPcmSamples(req.latent_prefix_frames), s);
+        } else {
+            audio_joined = try joinWavesCrossfade(allocator, waves.items, CHAIN_OVERLAP_SAMPLES, s);
+        }
     }
     errdefer if (audio_joined) |x| {
         _ = mlx.mlx_array_free(x);
@@ -5222,10 +7489,12 @@ fn generateChain(
     _ = mlx.mlx_clear_cache();
 
     const pshape = mlx.getShape(joined);
-    log.info("[minimax-h3] chain joined: {d} windows -> {d} frames, audio {s}\n", .{ n, pshape[2], if (audio_joined != null) "cross-faded" else "absent" });
+    const audio_tag = if (audio_joined == null) "absent" else if (latent_chain) "trim-joined" else "cross-faded";
+    log.info("[minimax-h3] chain joined: {d} windows -> {d} frames, audio {s}\n", .{ n, pshape[2], audio_tag });
     return .{
         .pixels = joined,
         .audio_latent = final_latent orelse return error.ChainNoWindows,
+        .video_latent = final_video_latent,
         .audio = audio_joined,
         .frame_count = @intCast(pshape[2]),
         .height = out_h,
@@ -5305,6 +7574,252 @@ fn jsonU32(v: std.json.Value) u32 {
         .integer => |i| @intCast(i),
         else => 0,
     };
+}
+
+test "minimax h3: a freshly loaded model starts with token reduction off, and runs blocks that way" {
+    // `Model` is built from an `undefined` aggregate, so a field's `= null` declaration is not an
+    // initializer: every optional feature has to be set in `loadInner`. The cluster worker
+    // calibrates a freshly loaded model, and the direct-forward parity test calls `forward`, both
+    // without passing through `generateOne` — so a garbage `tr_denoise`/`tr_plan` reaches
+    // `runBlocks`, which takes the reduced domain whenever both are non-null.
+    const a = testing.allocator;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    // The conformance fixture's toy geometry: partial RoPE needs rotDim() < attention_head_dim.
+    const cfg = Config{
+        .hidden_size = 64,
+        .num_layers = 1,
+        .token_refiner_num_layers = 0,
+        .num_attention_heads = 2,
+        .attention_head_dim = 32,
+        .ffn_hidden_size = 64,
+        .latents_dim = 4,
+        .text_dim = 64,
+        .timestep_input_dim = 32,
+        .time_embed_hidden_size = 64,
+        .time_embed_dim = 32,
+        .rope_inv_freq_len = 4,
+    };
+    var w = try toyDitWeights(a, cfg, s);
+    defer w.deinit();
+    var m = try Model.load(a, &w, cfg, mlx.mlx_dtype.bfloat16, s);
+    defer m.deinit();
+    try testing.expectEqual(@as(?*const tr_mod.Plan, null), m.tr_plan);
+    try testing.expect(m.tr_denoise == null);
+
+    // The same direct path `cluster.calibrate` takes, on the freshly loaded model.
+    const rows: c_int = 8;
+    var h = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(h);
+    try mlx.check(mlx.mlx_ones(&h, &[_]c_int{ rows, @intCast(cfg.hidden_size) }, 2, m.dtype, s));
+    const t_emb = try m.timeEmbedAs(&.{TimePair.same(500.0)}, s);
+    defer _ = mlx.mlx_array_free(t_emb);
+    var rope: RopeTables = .{ .cos = mlx.mlx_array_new(), .sin = mlx.mlx_array_new() };
+    defer rope.deinit();
+    const half = cfg.rotDim() / 2;
+    try mlx.check(mlx.mlx_ones(&rope.cos, &[_]c_int{ 1, rows, 1, @intCast(half) }, 4, m.dtype, s));
+    try mlx.check(mlx.mlx_zeros(&rope.sin, &[_]c_int{ 1, rows, 1, @intCast(half) }, 4, m.dtype, s));
+    const runs = [_]ModRun{.{ .start = 0, .end = @intCast(rows), .mod_row = 0 }};
+    try m.runBlocks(&h, t_emb, .{ .ctx = null }, &runs, rope, null, null, true, s);
+    try mlx.check(mlx.mlx_array_eval(h));
+}
+
+/// A whole toy DiT as a weight map: dense 2-D linears, 1-D norms, no audio stream. Enough to run
+/// `loadInner` end to end without a checkpoint on disk.
+fn toyDitWeights(a: std.mem.Allocator, cfg: Config, s: S) !Weights {
+    var w = Weights.init(a);
+    errdefer w.deinit();
+    const bf16 = mlx.mlx_dtype.bfloat16;
+    const f32t = mlx.mlx_dtype.float32;
+    const H: c_int = @intCast(cfg.hidden_size);
+    const inner: c_int = @intCast(cfg.innerDim());
+    const hd: c_int = @intCast(cfg.attention_head_dim);
+    const ffn: c_int = @intCast(cfg.ffn_hidden_size);
+    const ted: c_int = @intCast(cfg.time_embed_dim);
+    const text: c_int = @intCast(cfg.text_dim);
+    const tip: c_int = @intCast(cfg.timestep_input_dim);
+    const teh: c_int = @intCast(cfg.time_embed_hidden_size);
+    const patch: c_int = @intCast(cfg.videoPatchDim());
+    try toyPut(&w, a, s, "video_patch_proj.weight", &.{ H, patch }, f32t);
+    try toyPut(&w, a, s, "video_patch_proj.bias", &.{H}, f32t);
+    try toyPut(&w, a, s, "condition_proj.weight", &.{ H, text }, bf16);
+    try toyPut(&w, a, s, "condition_proj.bias", &.{H}, bf16);
+    try toyPut(&w, a, s, "time_embedder.proj_in.weight", &.{ H, tip }, f32t);
+    try toyPut(&w, a, s, "time_embedder.proj_in.bias", &.{H}, f32t);
+    try toyPut(&w, a, s, "time_embedder.proj_out.weight", &.{ ted, teh }, f32t);
+    try toyPut(&w, a, s, "time_embedder.proj_out.bias", &.{ted}, f32t);
+    try toyPut(&w, a, s, "rope.inv_freq", &.{@intCast(cfg.rope_inv_freq_len)}, f32t);
+    inline for (.{ "blocks.0", "token_refiner.blocks.0" }) |p| {
+        try toyPut(&w, a, s, p ++ ".attn.qkv_proj.weight", &.{ 3 * inner, H }, bf16);
+        try toyPut(&w, a, s, p ++ ".attn.q_norm.weight", &.{hd}, bf16);
+        try toyPut(&w, a, s, p ++ ".attn.k_norm.weight", &.{hd}, bf16);
+        try toyPut(&w, a, s, p ++ ".attn.out_proj.weight", &.{ H, inner }, bf16);
+        try toyPut(&w, a, s, p ++ ".mlp.fc1.weight", &.{ 2 * ffn, H }, bf16);
+        try toyPut(&w, a, s, p ++ ".mlp.fc2.weight", &.{ H, ffn }, bf16);
+        try toyPut(&w, a, s, p ++ ".norm1.weight", &.{H}, bf16);
+        try toyPut(&w, a, s, p ++ ".norm2.weight", &.{H}, bf16);
+    }
+    try toyPut(&w, a, s, "blocks.0.adaln_proj.linear.weight", &.{ 18 * H, ted }, bf16);
+    try toyPut(&w, a, s, "blocks.0.adaln_proj.linear.bias", &.{18 * H}, bf16);
+    try toyPut(&w, a, s, "token_refiner.final_norm.weight", &.{H}, bf16);
+    try toyPut(&w, a, s, "final_layer.adaln_proj.linear.weight", &.{ 2 * H, ted }, bf16);
+    try toyPut(&w, a, s, "final_layer.adaln_proj.linear.bias", &.{2 * H}, bf16);
+    try toyPut(&w, a, s, "final_layer.norm.weight", &.{H}, bf16);
+    try toyPut(&w, a, s, "final_layer.video_out.weight", &.{ patch, H }, f32t);
+    try toyPut(&w, a, s, "final_layer.video_out.bias", &.{patch}, f32t);
+    return w;
+}
+
+fn toyPut(w: *Weights, a: std.mem.Allocator, s: S, name: []const u8, shape: []const c_int, dt: mlx.mlx_dtype) !void {
+    var arr = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(arr);
+    try mlx.check(mlx.mlx_zeros(&arr, shape.ptr, @intCast(shape.len), dt, s));
+    try w.map.put(try a.dupe(u8, name), arr);
+}
+
+test "minimax h3: a text-encoder stack failure frees the handle it holds exactly once" {
+    // Walk every error path of the extracted LM stack with the repo's fault injector: `fault.arm(k)`
+    // makes the k-th checked mlx-c call report failure, so a later-layer failure can be forced
+    // without patching the stack. Before the ownership contract the caller's errdefer freed the input
+    // the helper had already released after layer 0 (a double free) while the helper leaked the
+    // handle it was holding (which the streamed stack has already evaluated).
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const cfg = TeConfig{ .hidden = 64, .heads = 2, .kv_heads = 1, .head_dim = 32, .intermediate = 128, .layers = 2 };
+    const dt = mlx.mlx_dtype.bfloat16;
+
+    // One two-layer text encoder on disk: the streamed stack loads its layers from the same file.
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var tensors = try toyTeTensors(aa, cfg);
+    try td.dir.writeFile(io, .{ .sub_path = "text_encoder.safetensors", .data = try tensors.bytes() });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = path_buf[0..try td.dir.realPath(io, &path_buf)];
+    const path_file = try std.fmt.allocPrint(aa, "{s}/text_encoder.safetensors", .{dir_path});
+
+    var w = try model_mod.loadWeightsSingleFile(a, path_file);
+    defer w.deinit();
+    var full = try TextEncoder.load(a, &w, cfg, dt, s);
+    defer full.deinit();
+    var embed_only = try TextEncoder.loadEmbedOnly(a, &w, cfg, dt, s);
+    defer embed_only.deinit();
+
+    const counts = try sweepTeStackFailures(&full, &embed_only, path_file, a, s);
+    // Both stacks were walked past their first layer — where the ownership disagreement began.
+    try testing.expect(counts.ordinary > 2 and counts.streamed > 2);
+}
+
+const SweepCounts = struct { ordinary: usize = 0, streamed: usize = 0 };
+
+test "minimax h3: a text-encoder layer that fails to load takes the embedding and the built layers with it" {
+    // `loadEmbedOnly` disarms its own embedding cleanup when it returns, so the caller owns that
+    // handle; a layer that fails to load must release it and the layers already built. MLX has no
+    // handle counter, so this pins the error path and the Zig allocation (all the fault-injected
+    // iterations run under the testing allocator).
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const cfg = TeConfig{ .hidden = 64, .heads = 2, .kv_heads = 1, .head_dim = 32, .intermediate = 128, .layers = 2 };
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var tensors = try toyTeTensors(aa, cfg);
+    try td.dir.writeFile(io, .{ .sub_path = "text_encoder.safetensors", .data = try tensors.bytes() });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = path_buf[0..try td.dir.realPath(io, &path_buf)];
+    const path_file = try std.fmt.allocPrint(aa, "{s}/text_encoder.safetensors", .{dir_path});
+    var w = try model_mod.loadWeightsSingleFile(a, path_file);
+    defer w.deinit();
+
+    var failures: usize = 0;
+    var k: u64 = 1;
+    while (k < 4000) : (k += 1) {
+        mlx.fault.arm(k);
+        const r = TextEncoder.load(a, &w, cfg, mlx.mlx_dtype.bfloat16, s);
+        const fired = mlx.fault.didFire();
+        mlx.fault.disarm();
+        if (r) |te| {
+            var t = te;
+            t.deinit();
+        } else |err| {
+            try testing.expectEqual(error.MlxError, err);
+            failures += 1;
+        }
+        if (!fired) break;
+    }
+    // A failure inside the layer loop is what this covers; the embedding is loaded before it.
+    try testing.expect(failures > 2);
+}
+
+fn sweepTeStackFailures(full: *TextEncoder, embed_only: *TextEncoder, path_file: []const u8, alloc: std.mem.Allocator, s: S) !SweepCounts {
+    const ids = [_]i32{ 65, 66, 67, 68 };
+    const items = [_]PresentItem{.{ .text = &ids }};
+    var counts: SweepCounts = .{};
+    var k: u64 = 1;
+    while (k < 4000) : (k += 1) {
+        var fired = false;
+        mlx.fault.arm(k);
+        {
+            const r = full.encodeItems(alloc, &items, s);
+            if (mlx.fault.didFire()) {
+                fired = true;
+                counts.ordinary += 1;
+            }
+            mlx.fault.disarm();
+            if (r) |ok| {
+                var p = ok;
+                p.deinit();
+            } else |err| try testing.expectEqual(error.MlxError, err);
+        }
+        mlx.fault.arm(k);
+        {
+            const r = embed_only.encodeItemsOpt(alloc, &items, path_file, s);
+            if (mlx.fault.didFire()) {
+                fired = true;
+                counts.streamed += 1;
+            }
+            mlx.fault.disarm();
+            if (r) |ok| {
+                var p = ok;
+                p.deinit();
+            } else |err| try testing.expectEqual(error.MlxError, err);
+        }
+        // What is observable to a test is that the failing call returns its error and releases the
+        // handle it holds exactly once: the double free this sweep was written for aborts the
+        // process instead. (MLX has no handle counter, and its own buffers move by tens of bytes per
+        // new graph shape — the same order as this toy stack's handles — so a leak cannot be read out
+        // of active memory here.)
+        if (!fired) break;
+    }
+    return counts;
+}
+
+fn toyTeTensors(a: std.mem.Allocator, cfg: TeConfig) !@import("../../sdk/testing/tensors.zig").Tensors {
+    const tz = @import("../../sdk/testing/tensors.zig");
+    const H: u64 = @intCast(cfg.hidden);
+    const hd: u64 = @intCast(cfg.head_dim);
+    const inner: u64 = @intCast(cfg.heads * cfg.head_dim);
+    const inter: u64 = @intCast(cfg.intermediate);
+    var t = tz.Tensors.init(a, 7);
+    try t.rand("model.embed_tokens.weight", .{}, &.{ 260, H }, .BF16, 0.5);
+    for (0..cfg.layers) |i| {
+        const p = "model.layers.{d}.";
+        try t.fill(p ++ "input_layernorm.weight", .{i}, &.{H}, .BF16, 1);
+        try t.fill(p ++ "post_attention_layernorm.weight", .{i}, &.{H}, .BF16, 1);
+        inline for (.{ .{ "self_attn.q_proj", inner, H }, .{ "self_attn.k_proj", hd, H }, .{ "self_attn.v_proj", hd, H }, .{ "self_attn.o_proj", H, inner }, .{ "mlp.gate_proj", inter, H }, .{ "mlp.up_proj", inter, H }, .{ "mlp.down_proj", H, inter } }) |l|
+            try t.rand(p ++ l[0] ++ ".weight", .{i}, &.{ l[1], l[2] }, .BF16, 0.1);
+        try t.fill(p ++ "self_attn.q_norm.weight", .{i}, &.{hd}, .BF16, 1);
+        try t.fill(p ++ "self_attn.k_norm.weight", .{i}, &.{hd}, .BF16, 1);
+    }
+    return t;
 }
 
 // Live end-to-end generation. Env-gated like the other weight-dependent
@@ -5602,7 +8117,7 @@ test "minimax h3: a ref block is DERIVED from its resolved reference" {
         .{ .kind = .video, .w = 1920, .h = 1080, .frames = 56, .soundtrack_samples = 48000 },
     };
     const audios = [_]RefInput{.{ .kind = .audio, .audio_samples = 32000 }};
-    var res = switch (try resolveRefs(a, &images, &videos, &audios, 864, 480, .match)) {
+    var res = switch (try resolveRefs(a, &images, &videos, &audios, 864, 480, .match, RefLimits.generation, 0)) {
         .ok => |r| r,
         .reject => return error.UnexpectedReject,
     };
@@ -5620,14 +8135,13 @@ test "minimax h3: timestep plan can index a GLOBAL schedule table" {
     defer layout.deinit();
 
     const sigma = 0.5;
-    var local = try buildTimestepPlan(a, &layout, sigma, 12.0, 3.0, .{});
-    defer local.deinit();
+    var local = try buildTimestepPlan(a, &layout, sigma, 12.0, 3.0, .{}, null);    defer local.deinit();
 
     // A global table containing the step's ts plus others, sorted.
     const t_v = 1.0 - sigma;
     const t_a = 1.0 - timeShiftSigma(sigma, 12.0, 3.0);
     const global = [_]TimePair{ .same(0.1), .same(t_a), .same(0.3), .same(t_v), .same(0.9) };
-    var g = try buildTimestepPlanGlobal(a, &layout, sigma, 12.0, 3.0, .{}, &global);
+    var g = try buildTimestepPlanGlobal(a, &layout, sigma, 12.0, 3.0, .{}, &global, null);
     defer g.deinit();
 
     // Same runs, but rows resolve into the GLOBAL table: t_a sits at global
@@ -5649,7 +8163,7 @@ test "minimax h3: schedule t-set collects every step's unique timesteps" {
     defer layout.deinit();
     const sigmas = try sigmaSchedule(a, 4, 12.0);
     defer a.free(sigmas);
-    const ts = try collectScheduleTs(a, &layout, sigmas, 12.0, 3.0, .{}, false);
+    const ts = try collectScheduleTs(a, &layout, sigmas, 12.0, 3.0, .{}, false, false);
     defer a.free(ts);
     // 4 steps x 2 timesteps (video, audio) minus the sigma=1 step, where both
     // schedules coincide at t=0: 7 distinct values, sorted ascending.
@@ -5657,7 +8171,7 @@ test "minimax h3: schedule t-set collects every step's unique timesteps" {
     for (1..ts.len) |i| try testing.expect(ts[i].t > ts[i - 1].t);
     // Every step's plan resolves inside the collected set.
     for (0..4) |i| {
-        var p = try buildTimestepPlanGlobal(a, &layout, sigmas[i], 12.0, 3.0, .{}, ts);
+        var p = try buildTimestepPlanGlobal(a, &layout, sigmas[i], 12.0, 3.0, .{}, ts, null);
         defer p.deinit();
         for (p.runs) |r| try testing.expect(r.mod_row / 3 < ts.len);
     }
@@ -5712,6 +8226,15 @@ test "minimax h3: constants match the reference" {
     try testing.expectEqual(AUDIO_LATENT_FPS, jsonU32(c.get("AUDIO_LATENT_FPS").?));
     try testing.expectApproxEqAbs(SIGMA_SHIFT_VIDEO, jsonF64(c.get("sigma_shift_video").?), 1e-12);
     try testing.expectApproxEqAbs(SIGMA_SHIFT_AUDIO, jsonF64(c.get("sigma_shift_audio").?), 1e-12);
+}
+
+test "minimax h3: a streamed prompt past the priced ceiling is refused by name" {
+    // The streamed reserve prices MAX_STREAM_PROMPT_TOKENS rows of prompt; the step refuses above
+    // it before the text encoder loads, so no accepted prompt is over what was reserved.
+    try testing.expect(!streamPromptRefusal(0));
+    try testing.expect(!streamPromptRefusal(MAX_STREAM_PROMPT_TOKENS));
+    try testing.expect(streamPromptRefusal(MAX_STREAM_PROMPT_TOKENS + 1));
+    try testing.expect(std.mem.indexOf(u8, stream_prompt_refusal, "4096") != null);
 }
 
 test "minimax h3: frame ladder snaps up to 17k+5" {
@@ -5874,7 +8397,7 @@ test "minimax h3: an image layout is text, one t slot per reference, then the ta
     const a = testing.allocator;
     // diffusers `build_image_packed_sequence`: 4 text rows, a 4x6 reference latent, a 4x4 target, no audio.
     const refs = [_]RefBlock{.{ .kind = .image, .latent_h = 4, .latent_w = 6 }};
-    var l = try PackedLayout.initFull(a, 4, 1, 4, 4, 0, &.{}, 1, &refs);
+    var l = try PackedLayout.initFull(a, 4, 1, 4, 4, 0, &.{}, 1, &refs, 0, 0, 0, 0);
     defer l.deinit();
     try testing.expectEqual(@as(u32, 4 + 6 + 4), l.seq_len);
     const pos = l.position_ids;
@@ -5893,8 +8416,7 @@ test "minimax h3: an image layout is text, one t slot per reference, then the ta
     for (0..4) |r| try testing.expectEqualSlices(f64, &.{ 5, tw[r / 2], tw[r % 2] }, pos[(10 + r) * 3 ..][0..3]);
 
     // No audio rows: no audio run, no audio timestep, and the references held at 0.999.
-    var p = try buildTimestepPlan(a, &l, 0.75, 1.0, 1.0, .{});
-    defer p.deinit();
+    var p = try buildTimestepPlan(a, &l, 0.75, 1.0, 1.0, .{}, null);    defer p.deinit();
     try testing.expectEqual(@as(usize, 2), p.n_unique);
     try testing.expectEqual(@as(usize, 3), p.runs.len);
     try testing.expectEqual(ModRun{ .start = 0, .end = 4, .mod_row = 1 }, p.runs[0]);
@@ -5905,12 +8427,11 @@ test "minimax h3: an image layout is text, one t slot per reference, then the ta
 test "minimax h3: the final layer reads the target's own timestep when the text span splits" {
     const a = testing.allocator;
     const refs = [_]RefBlock{.{ .kind = .image, .latent_h = 4, .latent_w = 4 }};
-    var l = try PackedLayout.initFull(a, 6, 2, 8, 8, 3, &.{}, 5, &refs);
+    var l = try PackedLayout.initFull(a, 6, 2, 8, 8, 3, &.{}, 5, &refs, 0, 0, 0, 0);
     defer l.deinit();
     const tags = [_]u8{ 1, 1, 0, 0, 0, 1 };
     l.text_tags = &tags;
-    var p = try buildTimestepPlan(a, &l, 0.5, SIGMA_SHIFT_VIDEO, SIGMA_SHIFT_AUDIO, .{});
-    defer p.deinit();
+    var p = try buildTimestepPlan(a, &l, 0.5, SIGMA_SHIFT_VIDEO, SIGMA_SHIFT_AUDIO, .{}, null);    defer p.deinit();
     const t_v = 0.5;
     const t_a = 1.0 - timeShiftSigma(0.5, SIGMA_SHIFT_VIDEO, SIGMA_SHIFT_AUDIO);
     try testing.expectEqual(t_v, p.unique_t[p.timestepRow(l.videoSegment())].t);
@@ -5925,8 +8446,7 @@ test "minimax h3: the timestep plan reads a PDD student's 0.999 clock" {
     var l = try PackedLayout.init(a, 8, 2, 4, 4, 8, &.{}, 5);
     defer l.deinit();
     const k: u32 = 3;
-    var plan = try buildTimestepPlan(a, &l, p.sigmaAt(p.nodes[k], SIGMA_SHIFT_VIDEO), SIGMA_SHIFT_VIDEO, SIGMA_SHIFT_AUDIO, .{ .max_t = p.max_t });
-    defer plan.deinit();
+    var plan = try buildTimestepPlan(a, &l, p.sigmaAt(p.nodes[k], SIGMA_SHIFT_VIDEO), SIGMA_SHIFT_VIDEO, SIGMA_SHIFT_AUDIO, .{ .max_t = p.max_t }, null);    defer plan.deinit();
     const t_a = 1.0 - p.sigmaAt(p.nodes[k], SIGMA_SHIFT_AUDIO);
     const found = for (plan.unique_t[0..plan.n_unique]) |t| {
         if (@abs(t.t - t_a) < 1e-12) break true;
@@ -6305,7 +8825,7 @@ test "minimax h3: ref2va request resolution orders and numbers references" {
     };
     const audios = [_]RefInput{.{ .kind = .audio, .audio_samples = 16000 }};
 
-    var res = switch (try resolveRefs(a, &images, &videos, &audios, 864, 480, .match)) {
+    var res = switch (try resolveRefs(a, &images, &videos, &audios, 864, 480, .match, RefLimits.generation, 0)) {
         .ok => |r| r,
         .reject => |why| {
             std.debug.print("unexpected reject: {s}\n", .{why.message()});
@@ -6358,7 +8878,7 @@ test "minimax h3: ref2va request resolution orders and numbers references" {
 
     // And the layout built from them is well-formed: the target streams stay
     // last, and every reference row is a CONDITION row.
-    var layout = try PackedLayout.initFull(a, 64, 17, 30, 54, 93, &.{}, 56, res.blocks);
+    var layout = try PackedLayout.initFull(a, 64, 17, 30, 54, 93, &.{}, 56, res.blocks, 0, 0, 0, 0);
     defer layout.deinit();
     try testing.expectEqual(SegmentKind.video, layout.videoSegment().kind);
     try testing.expectEqual(SegmentKind.audio, layout.audioSegment().kind);
@@ -6394,7 +8914,7 @@ test "minimax h3: ref2va rejects what it cannot honor, by name" {
         .{ .i = &.{}, .v = &empty, .au = &.{}, .want = .empty_video },
     };
     for (cases) |c| {
-        switch (try resolveRefs(a, c.i, c.v, c.au, 864, 480, .match)) {
+        switch (try resolveRefs(a, c.i, c.v, c.au, 864, 480, .match, RefLimits.generation, 0)) {
             .ok => |r| {
                 var rr = r;
                 rr.deinit();
@@ -6411,7 +8931,7 @@ test "minimax h3: ref2va rejects what it cannot honor, by name" {
     // The caps are INCLUSIVE — exactly at the limit must be served.
     const at_cap_i = rep(MAX_REF_IMAGES, img);
     const at_cap_v = rep(MAX_REF_VIDEOS, vid);
-    var ok = switch (try resolveRefs(a, &at_cap_i, &at_cap_v, &.{}, 864, 480, .max)) {
+    var ok = switch (try resolveRefs(a, &at_cap_i, &at_cap_v, &.{}, 864, 480, .max, RefLimits.generation, 0)) {
         .ok => |r| r,
         .reject => return error.TestUnexpectedResult,
     };
@@ -6443,7 +8963,7 @@ test "minimax h3: the reference set has a TOTAL cap, not just per-type ones" {
     const over_i = rep(9, img);
     const over_v = rep(3, vid);
     const over_a = rep(3, aud);
-    switch (try resolveRefs(a, &over_i, &over_v, &over_a, 864, 480, .max)) {
+    switch (try resolveRefs(a, &over_i, &over_v, &over_a, 864, 480, .max, RefLimits.generation, 0)) {
         .ok => return error.TestUnexpectedResult,
         .reject => |r| {
             try testing.expectEqual(RefReject.too_many_refs, r);
@@ -6457,18 +8977,47 @@ test "minimax h3: the reference set has a TOTAL cap, not just per-type ones" {
     const twelve_i = rep(6, img);
     const three_v = rep(3, vid);
     const four_a = rep(4, aud); // over the per-type cap too — that wins, it is more specific
-    switch (try resolveRefs(a, &twelve_i, &three_v, &four_a, 864, 480, .max)) {
+    switch (try resolveRefs(a, &twelve_i, &three_v, &four_a, 864, 480, .max, RefLimits.generation, 0)) {
         .ok => return error.TestUnexpectedResult,
         .reject => |r| try testing.expectEqual(RefReject.too_many_audios, r),
     }
     const six_i = rep(6, img);
     const three_a = rep(3, aud);
-    var ok = switch (try resolveRefs(a, &six_i, &three_v, &three_a, 864, 480, .max)) {
+    var ok = switch (try resolveRefs(a, &six_i, &three_v, &three_a, 864, 480, .max, RefLimits.generation, 0)) {
         .ok => |r| r,
         .reject => return error.TestUnexpectedResult,
     };
     defer ok.deinit();
     try testing.expectEqual(@as(usize, 12), ok.refs.len);
+}
+
+test "minimax h3: refmods visual profile allows 16 images; generation profile does not" {
+    const a = testing.allocator;
+    const img = RefInput{ .kind = .image, .w = 512, .h = 512 };
+    const rep = struct {
+        fn f(comptime n: usize, v: RefInput) [n]RefInput {
+            var b: [n]RefInput = undefined;
+            for (&b) |*e| e.* = v;
+            return b;
+        }
+    }.f;
+    const sixteen = rep(16, img);
+    switch (try resolveRefs(a, &sixteen, &.{}, &.{}, 864, 480, .match, RefLimits.generation, 0)) {
+        .ok => return error.TestUnexpectedResult,
+        .reject => |r| try testing.expectEqual(RefReject.too_many_images, r),
+    }
+    var ok16 = switch (try resolveRefs(a, &sixteen, &.{}, &.{}, 864, 480, .match, RefLimits.refmods_visual, 0)) {
+        .ok => |r| r,
+        .reject => return error.TestUnexpectedResult,
+    };
+    defer ok16.deinit();
+    try testing.expectEqual(@as(usize, 16), ok16.refs.len);
+
+    const seventeen = rep(17, img);
+    switch (try resolveRefs(a, &seventeen, &.{}, &.{}, 864, 480, .match, RefLimits.refmods_visual, 0)) {
+        .ok => return error.TestUnexpectedResult,
+        .reject => |r| try testing.expectEqual(RefReject.too_many_images, r),
+    }
 }
 
 test "h3 vsa: the packed layout hands VSA every segment in order, video segments as grids" {
@@ -6477,7 +9026,7 @@ test "h3 vsa: the packed layout hands VSA every segment in order, video segments
         .{ .kind = .image, .latent_h = 4, .latent_w = 4 },
         .{ .kind = .video, .latent_h = 4, .latent_w = 8, .latent_t = 2, .audio_t = 3 },
     };
-    var lay = try PackedLayout.initFull(a, 10, 3, 8, 12, 4, &.{}, 9, &refs);
+    var lay = try PackedLayout.initFull(a, 10, 3, 8, 12, 4, &.{}, 9, &refs, 0, 0, 0, 0);
     defer lay.deinit();
     const segs = try lay.vsaSegments(a);
     defer a.free(segs);
@@ -6542,6 +9091,10 @@ test "minimax h3: ref2va block layout matches the reference" {
             &.{},
             jsonU32(o.get("frame_count").?),
             refs,
+            0,
+            0,
+            0,
+            0,
         );
         defer layout.deinit();
 
@@ -6637,6 +9190,310 @@ test "minimax h3: ref2va block layout matches the reference" {
     }
 }
 
+test "minimax h3: token reduction pairs 864x480 fox layout" {
+    const a = testing.allocator;
+    var layout = try PackedLayout.init(a, 512, 17, 30, 54, 93, &.{}, 56);
+    defer layout.deinit();
+    const lin = layout.tokenReductionLayoutInput() orelse return error.TestExpectedError;
+    try testing.expectEqual(layout.seq_len, lin.video_target_start + lin.video_rows);
+    var plan = (try tr_mod.planFromLayout(a, lin)) orelse return error.TestExpectedError;
+    defer plan.deinit(a);
+    try testing.expect(plan.reduced_rows < plan.full_rows);
+    var tp = try buildTimestepPlan(a, &layout, 0.5, SIGMA_SHIFT_VIDEO, SIGMA_SHIFT_AUDIO, .{}, null);
+    defer tp.deinit();
+    const reduced = try modRunsReduced(a, &plan, tp.runs);
+    defer a.free(reduced);
+    try testing.expect(reduced.len > 0);
+    try testing.expectEqual(plan.reduced_rows, reduced[reduced.len - 1].end);
+}
+
+fn seqRope(a: std.mem.Allocator, n: u32) !RopeTables {
+    const buf = try a.alloc(f32, n);
+    defer a.free(buf);
+    for (buf, 0..) |*v, i| v.* = @floatFromInt(i);
+    const shape = [_]c_int{ 1, @intCast(n), 1, 1 };
+    return .{
+        .cos = mlx.mlx_array_new_data(buf.ptr, &shape, 4, .float32),
+        .sin = mlx.mlx_array_new_data(buf.ptr, &shape, 4, .float32),
+    };
+}
+
+fn copyI32(a: std.mem.Allocator, x: mlx.mlx_array, s: S) ![]i32 {
+    const c = try contig(x, s);
+    defer _ = mlx.mlx_array_free(c);
+    try mlx.check(mlx.mlx_array_eval(c));
+    const n: usize = @intCast(mlx.mlx_array_size(c));
+    const raw = mlx.mlx_array_data_int32(c) orelse return error.NoData;
+    return a.dupe(i32, raw[0..n]);
+}
+
+test "minimax h3: token reduction shape guard rejects a short pending residual" {
+    const a = testing.allocator;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var hbuf = [_]f32{ 1, 1, 2, 2, 3, 3 };
+    var h = mlx.mlx_array_new_data(&hbuf, &[_]c_int{ 3, 2 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(h);
+    var xbuf = [_]f32{ 1, 1, 2, 2 };
+    const x = mlx.mlx_array_new_data(&xbuf, &[_]c_int{ 2, 2 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(x);
+    var gbuf = [_]f32{ 1, 1 };
+    const g = mlx.mlx_array_new_data(&gbuf, &[_]c_int{ 1, 2 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(g);
+    var pend: ?PendingGate = PendingGate.init(x, g);
+    defer if (pend) |*p| p.deinit();
+    const runs = [_]ModRun{.{ .start = 0, .end = 3, .mod_row = 0 }};
+    try testing.expectError(error.TokenReductionShape, applyPending(&h, &pend, &runs, a, s));
+}
+
+test "minimax h3: token reduction applies pending before restore" {
+    const a = testing.allocator;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const prefix: u32 = 2;
+    const spatial_w: u32 = 3;
+    const video_rows: u32 = 3;
+    var plan = (try tr_mod.planFromLayout(a, .{
+        .seq_len = prefix + video_rows,
+        .video_target_start = prefix,
+        .video_rows = video_rows,
+        .latent_t = 1,
+        .latent_h = 2,
+        .latent_w = spatial_w * 2,
+    })) orelse return error.TestExpectedError;
+    defer plan.deinit(a);
+    try testing.expectEqual(@as(u32, 5), plan.full_rows);
+    try testing.expectEqual(@as(u32, 4), plan.reduced_rows);
+
+    var hbuf = [_]f32{ 1, 1, 3, 3, 10, 10, 20, 20, 30, 30 };
+    var h = mlx.mlx_array_new_data(&hbuf, &[_]c_int{ 5, 2 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(h);
+    var st: tr_mod.State = .{};
+    defer st.deinit();
+    try st.enterAfterBlock3(&h, &plan, a, s);
+    const pooled = try copyArrayF32(a, h, s);
+    defer a.free(pooled);
+    // Prefix identity, pair average 15, singleton 30. Both hidden columns match.
+    const pooled_expect = [_]f32{ 1, 1, 3, 3, 15, 15, 30, 30 };
+    for (pooled_expect, pooled) |want, got| try testing.expectApproxEqAbs(want, got, 1e-5);
+
+    var pbuf = [_]f32{ 0, 0, 0, 0, 4, 4, 8, 8 };
+    const px = mlx.mlx_array_new_data(&pbuf, &[_]c_int{ 4, 2 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(px);
+    var gbuf = [_]f32{ 0.25, 0.25 };
+    const gate = mlx.mlx_array_new_data(&gbuf, &[_]c_int{ 1, 2 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(gate);
+    var pend: ?PendingGate = PendingGate.init(px, gate);
+    defer if (pend) |*p| p.deinit();
+
+    const full_runs = [_]ModRun{.{ .start = 0, .end = 5, .mod_row = 0 }};
+    var reduced_owned: ?[]ModRun = try modRunsReduced(a, &plan, &full_runs);
+    defer if (reduced_owned) |rs| a.free(rs);
+    var runs_active: []const ModRun = reduced_owned.?;
+    var row_mod = try buildRowModReduced(a, &plan, &full_runs);
+    defer if (row_mod.ctx != null) {
+        _ = mlx.mlx_array_free(row_mod);
+    };
+    const eps = mlx.mlx_array_new_float(1e-6);
+    defer _ = mlx.mlx_array_free(eps);
+    var fused: ?FusedMod = .{ .row_mod = row_mod, .eps = eps };
+    var full_rope = try seqRope(a, plan.full_rows);
+    defer full_rope.deinit();
+    const pos = try a.alloc(f64, plan.full_rows * 3);
+    defer a.free(pos);
+    @memset(pos, 0);
+    var inv_buf = [_]f32{1};
+    const inv = mlx.mlx_array_new_data(&inv_buf, &[_]c_int{1}, 1, .float32);
+    defer _ = mlx.mlx_array_free(inv);
+    var paired: ?RopeTables = try buildReducedRope(a, pos, inv, &plan, .float32, s);
+    defer if (paired) |*r| r.deinit();
+    var active = paired.?;
+
+    // Restored [1, 3 | 11, 21, 32] is the unpool of reduced [1, 3 | 16, 32]
+    // (pooled 15/30 plus gate 0.25 times pending 4/8). Dropping pend yields 10, 20, 30.
+    try restoreTokenDomain(&h, &pend, &st, &plan, &full_runs, full_rope, &runs_active, &reduced_owned, &row_mod, &fused, &paired, &active, a, s);
+    try testing.expect(pend == null);
+    try testing.expectEqual(@as(c_int, 5), mlx.getShape(h)[0]);
+    try testing.expectEqual(@as(c_int, 2), mlx.getShape(h)[1]);
+    const got = try copyArrayF32(a, h, s);
+    defer a.free(got);
+    const restored = [_]f32{ 1, 1, 3, 3, 11, 11, 21, 21, 32, 32 };
+    for (restored, got) |want, v| try testing.expectApproxEqAbs(want, v, 1e-4);
+    try testing.expectEqual(@as(u32, 5), runs_active[runs_active.len - 1].end);
+    const map = try copyI32(a, row_mod, s);
+    defer a.free(map);
+    try testing.expectEqual(@as(usize, 5), map.len);
+    for (map) |row| try testing.expectEqual(@as(i32, 0), row);
+    try testing.expectEqual(plan.full_rows, ropeSeqLen(active));
+
+    var wbuf = [_]f32{ 1, 1 };
+    const w = mlx.mlx_array_new_data(&wbuf, &[_]c_int{2}, 1, .float32);
+    defer _ = mlx.mlx_array_free(w);
+    var zbuf = [_]f32{ 0, 0 };
+    const scale = mlx.mlx_array_new_data(&zbuf, &[_]c_int{ 1, 2 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(scale);
+    const shift = mlx.mlx_array_new_data(&zbuf, &[_]c_int{ 1, 2 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(shift);
+    const normed = try gateNormMod(&h, &pend, w, shift, scale, fused, runs_active, a, 1e-6, s);
+    defer _ = mlx.mlx_array_free(normed);
+    try testing.expectEqual(@as(c_int, 5), mlx.getShape(normed)[0]);
+}
+
+test "minimax h3: token reduction req7 metadata round-trips through restore" {
+    const a = testing.allocator;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const prefix: u32 = 214;
+    const spatial_h: u32 = 15;
+    const spatial_w: u32 = 27;
+    const latent_t: u32 = 17;
+    const video_rows = latent_t * spatial_h * spatial_w;
+    var plan = (try tr_mod.planFromLayout(a, .{
+        .seq_len = prefix + video_rows,
+        .video_target_start = prefix,
+        .video_rows = video_rows,
+        .latent_t = latent_t,
+        .latent_h = spatial_h * 2,
+        .latent_w = spatial_w * 2,
+    })) orelse return error.TestExpectedError;
+    defer plan.deinit(a);
+    try testing.expectEqual(@as(u32, 7099), plan.full_rows);
+    try testing.expectEqual(@as(u32, 3784), plan.reduced_rows);
+    try testing.expectEqual(@as(u32, 3570), plan.reduced_rows - prefix);
+
+    const full_runs = [_]ModRun{
+        .{ .start = 0, .end = prefix, .mod_row = 1 },
+        .{ .start = prefix, .end = plan.full_rows, .mod_row = 0 },
+    };
+    const full_mod = try buildRowMod(a, plan.full_rows, &full_runs);
+    defer _ = mlx.mlx_array_free(full_mod);
+    const red_mod = try buildRowModReduced(a, &plan, &full_runs);
+    defer _ = mlx.mlx_array_free(red_mod);
+    const full_i = try copyI32(a, full_mod, s);
+    defer a.free(full_i);
+    const red_i = try copyI32(a, red_mod, s);
+    defer a.free(red_i);
+    try testing.expectEqual(plan.reduced_rows, @as(u32, @intCast(red_i.len)));
+    for (0..plan.reduced_rows) |ri| {
+        try testing.expectEqual(full_i[plan.pairs_first[ri]], red_i[ri]);
+    }
+
+    var full_rope = try seqRope(a, plan.full_rows);
+    defer full_rope.deinit();
+    const pos = try a.alloc(f64, plan.full_rows * 3);
+    defer a.free(pos);
+    @memset(pos, 0);
+    var inv_buf = [_]f32{1};
+    const inv = mlx.mlx_array_new_data(&inv_buf, &[_]c_int{1}, 1, .float32);
+    defer _ = mlx.mlx_array_free(inv);
+    var paired: ?RopeTables = try buildReducedRope(a, pos, inv, &plan, .float32, s);
+    defer if (paired) |*r| r.deinit();
+    try testing.expectEqual(plan.reduced_rows, ropeSeqLen(paired.?));
+
+    const zeros = try a.alloc(f32, plan.full_rows);
+    defer a.free(zeros);
+    @memset(zeros, 0);
+    var h = mlx.mlx_array_new_data(zeros.ptr, &[_]c_int{ @intCast(plan.full_rows), 1 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(h);
+    var st: tr_mod.State = .{};
+    defer st.deinit();
+    try st.enterAfterBlock3(&h, &plan, a, s);
+    var reduced_owned: ?[]ModRun = try modRunsReduced(a, &plan, &full_runs);
+    defer if (reduced_owned) |rs| a.free(rs);
+    var runs_active: []const ModRun = reduced_owned.?;
+    var row_mod = try buildRowModReduced(a, &plan, &full_runs);
+    defer if (row_mod.ctx != null) {
+        _ = mlx.mlx_array_free(row_mod);
+    };
+    const eps = mlx.mlx_array_new_float(1e-6);
+    defer _ = mlx.mlx_array_free(eps);
+    var fused: ?FusedMod = .{ .row_mod = row_mod, .eps = eps };
+    var active = paired.?;
+    var pend: ?PendingGate = null;
+    defer if (pend) |*p| p.deinit();
+    try restoreTokenDomain(&h, &pend, &st, &plan, &full_runs, full_rope, &runs_active, &reduced_owned, &row_mod, &fused, &paired, &active, a, s);
+
+    try testing.expectEqual(@as(c_int, 7099), mlx.getShape(h)[0]);
+    try testing.expect(pend == null);
+    try testing.expectEqual(plan.full_rows, runs_active[runs_active.len - 1].end);
+    try testing.expectEqual(plan.full_rows, ropeSeqLen(active));
+    try testing.expect(active.cos.ctx == full_rope.cos.ctx);
+    const back = try copyI32(a, row_mod, s);
+    defer a.free(back);
+    try testing.expectEqualSlices(i32, full_i, back);
+}
+
+test "minimax h3: token reduction reduced rope uses the pair midpoint" {
+    const a = testing.allocator;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const prefix: u32 = 2;
+    const spatial_w: u32 = 3;
+    var plan = (try tr_mod.planFromLayout(a, .{
+        .seq_len = prefix + spatial_w,
+        .video_target_start = prefix,
+        .video_rows = spatial_w,
+        .latent_t = 1,
+        .latent_h = 2,
+        .latent_w = spatial_w * 2,
+    })) orelse return error.TestExpectedError;
+    defer plan.deinit(a);
+    try testing.expectEqual(@as(u32, 4), plan.reduced_rows);
+
+    // Prefix rows stay put. The width-0/1 pair is not the even token (0): its
+    // midpoint is (1, 2, 1). The odd column is a singleton.
+    const pos = try a.alloc(f64, plan.full_rows * 3);
+    defer a.free(pos);
+    const src = [_][3]f64{
+        .{ 3, 5, 7 },
+        .{ 9, 1, 4 },
+        .{ 0, 0, 0 },
+        .{ 2, 4, 2 },
+        .{ 5, 6, 8 },
+    };
+    for (src, 0..) |p, i| {
+        pos[i * 3 + 0] = p[0];
+        pos[i * 3 + 1] = p[1];
+        pos[i * 3 + 2] = p[2];
+    }
+    var inv_buf: [16]f32 = undefined;
+    for (&inv_buf, 0..) |*v, f| v.* = @floatFromInt(f + 1);
+    const inv = mlx.mlx_array_new_data(&inv_buf, &[_]c_int{16}, 1, .float32);
+    defer _ = mlx.mlx_array_free(inv);
+    var rope = try buildReducedRope(a, pos, inv, &plan, .float32, s);
+    defer rope.deinit();
+    const shp = mlx.getShape(rope.cos);
+    try testing.expectEqual(@as(usize, 4), shp.len);
+    try testing.expectEqual(@as(c_int, 1), shp[0]);
+    try testing.expectEqual(@as(c_int, 4), shp[1]);
+    try testing.expectEqual(@as(c_int, 1), shp[2]);
+    try testing.expectEqual(@as(c_int, 48), shp[3]);
+
+    const got_c = try copyArrayF32(a, rope.cos, s);
+    defer a.free(got_c);
+    const got_s = try copyArrayF32(a, rope.sin, s);
+    defer a.free(got_s);
+    const expect_mid = [_][3]f64{
+        .{ 3, 5, 7 },
+        .{ 9, 1, 4 },
+        .{ 1, 2, 1 },
+        .{ 5, 6, 8 },
+    };
+    for (expect_mid, 0..) |mid, ri| {
+        for (0..3) |ax| {
+            for (0..16) |f| {
+                const ang: f32 = @as(f32, @floatCast(mid[ax])) * @as(f32, @floatFromInt(f + 1));
+                const i = ri * 48 + ax * 16 + f;
+                try testing.expectApproxEqAbs(@cos(ang), got_c[i], 1e-5);
+                try testing.expectApproxEqAbs(@sin(ang), got_s[i], 1e-5);
+            }
+        }
+    }
+    // The even-token rule would have returned cos(0), sin(0) for this pair.
+    try testing.expectApproxEqAbs(@as(f32, @cos(1.0)), got_c[2 * 48 + 2 * 16], 1e-5);
+    try testing.expect(got_c[2 * 48 + 2 * 16] != 1);
+}
+
 test "minimax h3: timestep plan assigns modulation rows" {
     const a = testing.allocator;
 
@@ -6644,8 +9501,7 @@ test "minimax h3: timestep plan assigns modulation rows" {
     // must not allocate rows for condition classes that are absent.
     var l1 = try PackedLayout.init(a, 512, 17, 30, 54, 93, &.{}, 56);
     defer l1.deinit();
-    var p1 = try buildTimestepPlan(a, &l1, 0.5, SIGMA_SHIFT_VIDEO, SIGMA_SHIFT_AUDIO, .{});
-    defer p1.deinit();
+    var p1 = try buildTimestepPlan(a, &l1, 0.5, SIGMA_SHIFT_VIDEO, SIGMA_SHIFT_AUDIO, .{}, null);    defer p1.deinit();
     try testing.expectEqual(@as(usize, 2), p1.n_unique);
     try testing.expectEqual(l1.segments.len, p1.runs.len);
     // unique_t is sorted ascending, and the audio schedule runs AHEAD of the
@@ -6663,8 +9519,7 @@ test "minimax h3: timestep plan assigns modulation rows" {
     // distinct timestep — the row the AdaLN reshape must have space for.
     var l2 = try PackedLayout.init(a, 512, 17, 30, 54, 93, &.{.first}, 56);
     defer l2.deinit();
-    var p2 = try buildTimestepPlan(a, &l2, 0.5, SIGMA_SHIFT_VIDEO, SIGMA_SHIFT_AUDIO, .{});
-    defer p2.deinit();
+    var p2 = try buildTimestepPlan(a, &l2, 0.5, SIGMA_SHIFT_VIDEO, SIGMA_SHIFT_AUDIO, .{}, null);    defer p2.deinit();
     try testing.expectEqual(@as(usize, 3), p2.n_unique);
     try testing.expectApproxEqAbs(VISUAL_COND_TIMESTEP, p2.unique_t[2].t, 1e-12);
     // The cond segment carries the VIDEO modality tag but the condition
@@ -6686,6 +9541,139 @@ test "minimax h3: timestep plan assigns modulation rows" {
     try testing.expectEqual(l2.seq_len, cursor);
 }
 
+test "minimax h3: refs with prefix and suffix pins — layout, overlap, cond timesteps" {
+    const a = testing.allocator;
+    const shape = temporalShape(56);
+    const refs = [_]RefBlock{
+        .{ .kind = .image, .latent_h = 4, .latent_w = 4 },
+        .{ .kind = .audio, .audio_t = 5 },
+    };
+    const pin_v = overlapVideoLatentT(22);
+    const pin_a = overlapAudioLatentT(22);
+    var layout = try PackedLayout.initFull(a, 8, shape.latent_t, 4, 4, shape.audio_t, &.{}, 56, &refs, pin_v, pin_v, pin_a, pin_a);
+    defer layout.deinit();
+
+    try testing.expect(@as(u64, layout.seq_len) > 8 + refCondRows(&refs));
+
+    var saw_ref_img = false;
+    var saw_ref_audio = false;
+    var vpin_count: u32 = 0;
+    var apin_count: u32 = 0;
+    for (layout.segments) |seg| {
+        switch (seg.kind) {
+            .ref_img => saw_ref_img = true,
+            .ref_audio => saw_ref_audio = true,
+            .video_pin => vpin_count += 1,
+            .audio_pin => apin_count += 1,
+            else => {},
+        }
+    }
+    try testing.expect(saw_ref_img and saw_ref_audio);
+    try testing.expectEqual(@as(u32, 2), vpin_count);
+    try testing.expectEqual(@as(u32, 2), apin_count);
+
+    for (layout.segments, 0..) |seg, i| {
+        if (i > 0) try testing.expectEqual(layout.segments[i - 1].end, seg.start);
+    }
+    try testing.expectEqual(layout.seq_len, layout.segments[layout.segments.len - 1].end);
+
+    var plan = try buildTimestepPlan(a, &layout, 0.5, SIGMA_SHIFT_VIDEO, SIGMA_SHIFT_AUDIO, .{}, null);    defer plan.deinit();
+    var vis_cond_i: ?usize = null;
+    var aud_cond_i: ?usize = null;
+    for (plan.unique_t, 0..) |t, i| {
+        if (t.t == VISUAL_COND_TIMESTEP) vis_cond_i = i;
+        if (t.t == AUDIO_COND_TIMESTEP) aud_cond_i = i;
+    }
+    try testing.expect(vis_cond_i != null);
+    try testing.expect(aud_cond_i != null);
+    for (layout.segments) |seg| {
+        switch (seg.kind) {
+            .ref_img, .video_pin, .ref_audio, .audio_pin => {},
+            else => continue,
+        }
+        var found: ?ModRun = null;
+        for (plan.runs) |run| {
+            if (run.start == seg.start and run.end == seg.end) {
+                found = run;
+                break;
+            }
+        }
+        const run = found orelse return error.TestExpectedValue;
+        switch (seg.kind) {
+            .ref_img, .video_pin => try testing.expectEqual(@as(u32, @intCast(vis_cond_i.?)) * 3 + 0, run.mod_row),
+            .ref_audio, .audio_pin => try testing.expectEqual(@as(u32, @intCast(aud_cond_i.?)) * 3 + 2, run.mod_row),
+            else => {},
+        }
+    }
+}
+
+test "minimax h3: latent pin rows use conditioning timesteps, not generation noise" {
+    const a = testing.allocator;
+    const shape = temporalShape(56);
+    const k = overlapVideoLatentT(22);
+    const pin_a = overlapAudioLatentT(22);
+    var layout = try PackedLayout.initFull(a, 8, shape.latent_t, 4, 4, shape.audio_t, &.{}, 56, &.{}, k, 0, pin_a, 0);
+    defer layout.deinit();
+    var plan = try buildTimestepPlan(a, &layout, 0.5, SIGMA_SHIFT_VIDEO, SIGMA_SHIFT_AUDIO, .{}, null);    defer plan.deinit();
+    try testing.expect(plan.n_unique >= 3);
+    var vis_cond_i: ?usize = null;
+    var aud_cond_i: ?usize = null;
+    for (plan.unique_t, 0..) |t, i| {
+        if (t.t == VISUAL_COND_TIMESTEP) vis_cond_i = i;
+        if (t.t == AUDIO_COND_TIMESTEP) aud_cond_i = i;
+    }
+    try testing.expect(vis_cond_i != null);
+    try testing.expect(aud_cond_i != null);
+    for (layout.segments) |seg| {
+        switch (seg.kind) {
+            .video_pin, .audio_pin => {},
+            else => continue,
+        }
+        var found: ?ModRun = null;
+        for (plan.runs) |run| {
+            if (run.start == seg.start and run.end == seg.end) {
+                found = run;
+                break;
+            }
+        }
+        const run = found orelse return error.TestExpectedValue;
+        switch (seg.kind) {
+            .video_pin => try testing.expectEqual(@as(u32, @intCast(vis_cond_i.?)) * 3 + 0, run.mod_row),
+            .audio_pin => try testing.expectEqual(@as(u32, @intCast(aud_cond_i.?)) * 3 + 2, run.mod_row),
+            else => {},
+        }
+    }
+}
+
+test "minimax h3: the last layer emits every audio row a layout carries" {
+    const a = testing.allocator;
+    const shape = temporalShape(5);
+    const p = shape.audio_t / 2;
+    const audio_kinds = [_]SegmentKind{ .audio_pin, .audio };
+
+    // Pins take EVERY row: no free `.audio` segment exists, and the head still emits the stream.
+    var pinned = try PackedLayout.initFull(a, 8, shape.latent_t, 4, 4, shape.audio_t, &.{}, 5, &.{}, 0, 0, p, shape.audio_t - p);
+    defer pinned.deinit();
+    var free_audio: u32 = 0;
+    for (pinned.segments) |seg| {
+        if (seg.kind == .audio) free_audio += 1;
+    }
+    try testing.expectEqual(@as(u32, 0), free_audio);
+    try testing.expectEqual(shape.audio_t * 2, pinned.streamRows(&audio_kinds));
+
+    // A free segment and its pins together are every row, in packed order.
+    var partly = try PackedLayout.initFull(a, 8, shape.latent_t, 4, 4, shape.audio_t, &.{}, 5, &.{}, 0, 0, p, 0);
+    defer partly.deinit();
+    try testing.expectEqual(shape.audio_t * 2, partly.streamRows(&audio_kinds));
+
+    // An image layout is the only one with nothing to emit — and it is also the only one with no
+    // audio rows at all, so the row count and the early return cannot disagree.
+    var image = try PackedLayout.initFull(a, 8, 1, 4, 4, 0, &.{}, 1, &.{}, 0, 0, 0, 0);
+    defer image.deinit();
+    try testing.expectEqual(@as(u32, 0), image.streamRows(&audio_kinds));
+    try testing.expectEqual(@as(usize, 0), image.audio_update.len);
+}
+
 test "minimax h3: a vision-carrying text span splits into tag runs" {
     const a = testing.allocator;
 
@@ -6694,8 +9682,7 @@ test "minimax h3: a vision-carrying text span splits into tag runs" {
 
     // Uniform text: exactly one run per segment, the pre-vision behaviour.
     {
-        var p = try buildTimestepPlan(a, &l, 0.5, SIGMA_SHIFT_VIDEO, SIGMA_SHIFT_AUDIO, .{});
-        defer p.deinit();
+        var p = try buildTimestepPlan(a, &l, 0.5, SIGMA_SHIFT_VIDEO, SIGMA_SHIFT_AUDIO, .{}, null);        defer p.deinit();
         try testing.expectEqual(l.segments.len, p.runs.len);
         try testing.expectEqual(@as(u32, 0 * 3 + 1), p.runs[0].mod_row);
     }
@@ -6705,8 +9692,7 @@ test "minimax h3: a vision-carrying text span splits into tag runs" {
     // this wrong and the pads are modulated with text statistics — silent.
     const tags = [_]u8{ 1, 1, 0, 0, 0, 0, 1, 1, 1, 1 };
     l.text_tags = &tags;
-    var p = try buildTimestepPlan(a, &l, 0.5, SIGMA_SHIFT_VIDEO, SIGMA_SHIFT_AUDIO, .{});
-    defer p.deinit();
+    var p = try buildTimestepPlan(a, &l, 0.5, SIGMA_SHIFT_VIDEO, SIGMA_SHIFT_AUDIO, .{}, null);    defer p.deinit();
 
     // 3 text runs + audio + video.
     try testing.expectEqual(@as(usize, 5), p.runs.len);
@@ -6728,8 +9714,7 @@ test "minimax h3: a vision-carrying text span splits into tag runs" {
     // trusted: a mismatched split would silently mis-modulate every later row.
     const short = [_]u8{ 1, 0 };
     l.text_tags = &short;
-    var p2 = try buildTimestepPlan(a, &l, 0.5, SIGMA_SHIFT_VIDEO, SIGMA_SHIFT_AUDIO, .{});
-    defer p2.deinit();
+    var p2 = try buildTimestepPlan(a, &l, 0.5, SIGMA_SHIFT_VIDEO, SIGMA_SHIFT_AUDIO, .{}, null);    defer p2.deinit();
     try testing.expectEqual(l.segments.len, p2.runs.len);
 }
 
@@ -7373,15 +10358,15 @@ test "minimax h3: a frame count near the u32 limit reaches the transport cap ins
     try testing.expectEqual(@as(u32, 22), alignFrameCount(18));
     try testing.expectEqual(@as(u32, 22), alignFrameCount(22));
     try testing.expectEqual(@as(u32, max), alignFrameCount(max - 3));
-    try testing.expect(chainDeliveredFrames(6, max) > 1 << 24);
+    try testing.expect(chainDeliveredFrames(6, max, 0) > 1 << 24);
     try testing.expect(temporalShape(max).frame_count >= 1 << 24);
 }
 
 test "minimax h3: chain math — delivered frames, overlap width, cross-fade seam" {
     // Each seam drops the duplicate join frame.
-    try testing.expectEqual(@as(u32, 124), chainDeliveredFrames(1, 124));
-    try testing.expectEqual(@as(u32, 247), chainDeliveredFrames(2, 124));
-    try testing.expectEqual(@as(u32, 370), chainDeliveredFrames(3, 124));
+    try testing.expectEqual(@as(u32, 124), chainDeliveredFrames(1, 124, 0));
+    try testing.expectEqual(@as(u32, 247), chainDeliveredFrames(2, 124, 0));
+    try testing.expectEqual(@as(u32, 370), chainDeliveredFrames(3, 124, 0));
     // One video frame of audio at 32 kHz / 24 fps.
     try testing.expectEqual(@as(usize, 1333), CHAIN_OVERLAP_SAMPLES);
 
@@ -7413,6 +10398,553 @@ test "minimax h3: chain math — delivered frames, overlap width, cross-fade sea
     const j3 = try crossfadeJoin(a, &.{&s1}, 2);
     defer a.free(j3);
     try testing.expectEqualSlices(f32, &s1, j3);
+}
+
+test "minimax h3: latent_out sidecar targets exclude reference rows" {
+    const a = testing.allocator;
+    const text_len: u32 = 64;
+    const latent_t: u32 = 17;
+    const lat_h: u32 = 30;
+    const lat_w: u32 = 54;
+    const audio_t: u32 = 93;
+    const frame_count: u32 = 56;
+    const frame_rows: u32 = (lat_h / PATCH_H) * (lat_w / PATCH_W);
+    const n_video_rows = latent_t * frame_rows;
+    const n_audio_rows = audio_t * 2;
+
+    var base = try PackedLayout.initFull(a, text_len, latent_t, lat_h, lat_w, audio_t, &.{}, frame_count, &.{}, 0, 0, 0, 0);
+    defer base.deinit();
+    const refs = [_]RefBlock{
+        .{ .kind = .image, .latent_h = lat_h, .latent_w = lat_w },
+        .{ .kind = .audio, .audio_t = 40 },
+    };
+    var with_refs = try PackedLayout.initFull(a, text_len, latent_t, lat_h, lat_w, audio_t, &.{}, frame_count, &refs, 0, 0, 0, 0);
+    defer with_refs.deinit();
+
+    const v_base = base.videoSegment().end - base.videoSegment().start;
+    const v_ref = with_refs.videoSegment().end - with_refs.videoSegment().start;
+    const a_base = base.audioSegment().end - base.audioSegment().start;
+    const a_ref = with_refs.audioSegment().end - with_refs.audioSegment().start;
+    try testing.expectEqual(v_base, v_ref);
+    try testing.expectEqual(a_base, a_ref);
+    try testing.expectEqual(n_video_rows, v_base);
+    try testing.expectEqual(n_audio_rows, a_base);
+    try testing.expect(with_refs.seq_len > base.seq_len);
+
+    var img_true: u32 = 0;
+    for (with_refs.img_update) |v| img_true += @intFromBool(v);
+    try testing.expectEqual(n_video_rows, img_true);
+}
+
+test "minimax h3: latent suffix — pin is the time-grid tail, denoise leads it" {
+    const a = testing.allocator;
+    const shape = temporalShape(56);
+    const k = overlapVideoLatentT(22);
+    const pin_a = overlapAudioLatentT(22);
+    var layout_a = try PackedLayout.initFull(a, 8, shape.latent_t, 4, 4, shape.audio_t, &.{}, 56, &.{}, 0, 0, 0, 0);
+    defer layout_a.deinit();
+    var layout_b = try PackedLayout.initFull(a, 8, shape.latent_t, 4, 4, shape.audio_t, &.{}, 56, &.{}, 0, k, 0, pin_a);
+    defer layout_b.deinit();
+    const frame_rows = (layout_a.latent_h / PATCH_H) * (layout_a.latent_w / PATCH_W);
+    const v0 = layout_a.videoSegment();
+    var pin_seg: Segment = undefined;
+    for (layout_b.segments) |seg| {
+        if (seg.kind == .video_pin) pin_seg = seg;
+    }
+    const v1 = layout_b.videoSegment();
+    const free_v_t = shape.latent_t - k;
+    for (0..free_v_t * frame_rows) |r| {
+        for (0..3) |ax| {
+            try testing.expectApproxEqAbs(
+                layout_a.position_ids[(v0.start + r) * 3 + ax],
+                layout_b.position_ids[(v1.start + r) * 3 + ax],
+                1e-9,
+            );
+        }
+    }
+    for (0..k * frame_rows) |r| {
+        for (0..3) |ax| {
+            try testing.expectApproxEqAbs(
+                layout_a.position_ids[(v0.start + free_v_t * frame_rows + r) * 3 + ax],
+                layout_b.position_ids[(pin_seg.start + r) * 3 + ax],
+                1e-9,
+            );
+        }
+    }
+}
+
+test "minimax h3: latent both-ends — audio segments are pin head, free, pin tail" {
+    const a = testing.allocator;
+    const shape = temporalShape(73);
+    const k = overlapVideoLatentT(22);
+    const pin_a = overlapAudioLatentT(22);
+    var layout = try PackedLayout.initFull(a, 8, shape.latent_t, 4, 4, shape.audio_t, &.{}, 73, &.{}, k, k, pin_a, pin_a);
+    defer layout.deinit();
+    var kinds: [5]SegmentKind = undefined;
+    var n: usize = 0;
+    for (layout.segments) |seg| {
+        if (seg.kind == .audio_pin or seg.kind == .audio) {
+            kinds[n] = seg.kind;
+            n += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 3), n);
+    try testing.expectEqual(SegmentKind.audio_pin, kinds[0]);
+    try testing.expectEqual(SegmentKind.audio, kinds[1]);
+    try testing.expectEqual(SegmentKind.audio_pin, kinds[2]);
+    const mid_a_t = shape.audio_t - pin_a * 2;
+    try testing.expect(mid_a_t > 0);
+    var pre_rows: u32 = 0;
+    var mid_rows: u32 = 0;
+    var suf_rows: u32 = 0;
+    for (layout.segments) |seg| {
+        const nrows = seg.end - seg.start;
+        switch (seg.kind) {
+            .audio_pin => {
+                if (pre_rows == 0) pre_rows = nrows else suf_rows = nrows;
+            },
+            .audio => mid_rows = nrows,
+            else => {},
+        }
+    }
+    try testing.expectEqual(@as(u32, pin_a * 2), pre_rows);
+    try testing.expectEqual(@as(u32, mid_a_t * 2), mid_rows);
+    try testing.expectEqual(@as(u32, pin_a * 2), suf_rows);
+}
+
+test "minimax h3: latent prefix — pin is the time-grid head, denoise continues after it" {
+    const a = testing.allocator;
+    const shape = temporalShape(56);
+    const k = overlapVideoLatentT(22);
+    const pin_a = overlapAudioLatentT(22);
+    var layout_a = try PackedLayout.initFull(a, 8, shape.latent_t, 4, 4, shape.audio_t, &.{}, 56, &.{}, 0, 0, 0, 0);
+    defer layout_a.deinit();
+    var layout_b = try PackedLayout.initFull(a, 8, shape.latent_t, 4, 4, shape.audio_t, &.{}, 56, &.{}, k, 0, pin_a, 0);
+    defer layout_b.deinit();
+    const frame_rows = (layout_a.latent_h / PATCH_H) * (layout_a.latent_w / PATCH_W);
+    const v0 = layout_a.videoSegment();
+    var pin_seg: Segment = undefined;
+    for (layout_b.segments) |seg| {
+        if (seg.kind == .video_pin) pin_seg = seg;
+    }
+    const v1 = layout_b.videoSegment();
+    for (0..k * frame_rows) |r| {
+        for (0..3) |ax| {
+            try testing.expectApproxEqAbs(
+                layout_a.position_ids[(v0.start + r) * 3 + ax],
+                layout_b.position_ids[(pin_seg.start + r) * 3 + ax],
+                1e-9,
+            );
+        }
+    }
+    for (0..3) |ax| {
+        try testing.expectApproxEqAbs(
+            layout_a.position_ids[(v0.start + k * frame_rows) * 3 + ax],
+            layout_b.position_ids[v1.start * 3 + ax],
+            1e-9,
+        );
+    }
+}
+
+test "minimax h3: pin noise fade is zero at the inner edge and full at the outer" {
+    try testing.expectEqual(@as(f32, 0), pinNoiseScale(.prefix, 4, 5, 0.3));
+    try testing.expectApproxEqAbs(@as(f32, 0.3), pinNoiseScale(.prefix, 0, 5, 0.3), 1e-6);
+    try testing.expectEqual(@as(f32, 0), pinNoiseScale(.suffix, 0, 5, 0.3));
+    try testing.expectApproxEqAbs(@as(f32, 0.3), pinNoiseScale(.suffix, 4, 5, 0.3), 1e-6);
+    try testing.expectEqual(@as(f32, 0), pinNoiseScale(.prefix, 0, 1, 0.3));
+}
+
+test "minimax h3: pin advanced defaults match legacy output geometry" {
+    const shape = temporalShape(56);
+    const k = overlapVideoLatentT(22);
+    const pin_a = overlapAudioLatentT(22);
+    try testing.expectEqual(shape.latent_t, outputVideoLatentT(shape.latent_t, k, 0, true, true));
+    try testing.expectEqual(shape.latent_t - k, outputVideoLatentT(shape.latent_t, k, 0, false, true));
+    try testing.expectEqual(shape.audio_t, outputAudioLatentT(shape.audio_t, pin_a, 0, true, true));
+    try testing.expectEqual(shape.audio_t - pin_a, outputAudioLatentT(shape.audio_t, pin_a, 0, false, true));
+}
+
+test "minimax h3: late pin lock defers restore until from_step" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const pin_n: c_int = 2;
+    const rows: c_int = 6;
+
+    var pin_buf: [8]f32 = undefined;
+    for (&pin_buf, 0..) |*v, i| v.* = @floatFromInt(i);
+    const pin = mlx.mlx_array_new_data(&pin_buf, &[_]c_int{ pin_n, 4 }, 2, mlx.mlx_dtype.float32);
+    defer _ = mlx.mlx_array_free(pin);
+
+    var early_dst_buf: [24]f32 = undefined;
+    for (&early_dst_buf, 0..) |*v, i| v.* = @floatFromInt(100 + i);
+    const early_dst = mlx.mlx_array_new_data(&early_dst_buf, &[_]c_int{ rows, 4 }, 2, mlx.mlx_dtype.float32);
+    defer _ = mlx.mlx_array_free(early_dst);
+    var early_ax_buf: [24]f32 = undefined;
+    for (&early_ax_buf, 0..) |*v, i| v.* = @floatFromInt(200 + i);
+    const early_ax = mlx.mlx_array_new_data(&early_ax_buf, &[_]c_int{ rows, 4 }, 2, mlx.mlx_dtype.float32);
+    defer _ = mlx.mlx_array_free(early_ax);
+
+    const early = try restorePinnedLatentStep(early_dst, early_ax, 1, pin, null, pin_n, 0, null, null, 0, 0, 0, 3, 0, s);
+    defer {
+        if (early[0].ctx != early_dst.ctx) _ = mlx.mlx_array_free(early[0]);
+        if (early[1].ctx != early_ax.ctx) _ = mlx.mlx_array_free(early[1]);
+    }
+    try testing.expectEqual(@as(f32, 100), try readRow0F32(early[0], s));
+    try testing.expectEqual(@as(f32, 200), try readRow0F32(early[1], s));
+
+    var late_dst_buf: [24]f32 = undefined;
+    for (&late_dst_buf, 0..) |*v, i| v.* = @floatFromInt(100 + i);
+    const late_dst = mlx.mlx_array_new_data(&late_dst_buf, &[_]c_int{ rows, 4 }, 2, mlx.mlx_dtype.float32);
+    var late_ax_buf: [24]f32 = undefined;
+    for (&late_ax_buf, 0..) |*v, i| v.* = @floatFromInt(200 + i);
+    const late_ax = mlx.mlx_array_new_data(&late_ax_buf, &[_]c_int{ rows, 4 }, 2, mlx.mlx_dtype.float32);
+    defer _ = mlx.mlx_array_free(late_ax);
+
+    const late = try restorePinnedLatentStep(late_dst, late_ax, 3, pin, null, pin_n, 0, null, null, 0, 0, 0, 3, 0, s);
+    defer _ = mlx.mlx_array_free(late[0]);
+    defer {
+        if (late[1].ctx != late_ax.ctx) _ = mlx.mlx_array_free(late[1]);
+    }
+    try testing.expectEqual(@as(f32, 0), try readRow0F32(late[0], s));
+}
+
+fn readRow0F32(x: mlx.mlx_array, stream: mlx.mlx_stream) !f32 {
+    const c = try contig(x, stream);
+    defer _ = mlx.mlx_array_free(c);
+    try mlx.check(mlx.mlx_array_eval(c));
+    const raw = mlx.mlx_array_data_float32(c) orelse return error.NoData;
+    return raw[0];
+}
+
+fn f32ArrayBytes(x: mlx.mlx_array) usize {
+    const shp = mlx.getShape(x);
+    var n: usize = 1;
+    for (shp) |d| n *= @intCast(d);
+    return n;
+}
+
+fn expectSameF32ArrayBytes(a: mlx.mlx_array, b: mlx.mlx_array, s: S) !void {
+    const ca = try contig(a, s);
+    defer _ = mlx.mlx_array_free(ca);
+    const cb = try contig(b, s);
+    defer _ = mlx.mlx_array_free(cb);
+    try mlx.check(mlx.mlx_array_eval(ca));
+    try mlx.check(mlx.mlx_array_eval(cb));
+    const da = mlx.mlx_array_data_float32(ca) orelse return error.NoData;
+    const db = mlx.mlx_array_data_float32(cb) orelse return error.NoData;
+    const na = f32ArrayBytes(ca);
+    const nb = f32ArrayBytes(cb);
+    try testing.expectEqual(na, nb);
+    try testing.expectEqualSlices(f32, da[0..na], db[0..nb]);
+}
+
+test "minimax h3: pin advanced defaults leave decode row selection unchanged" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const rows: c_int = 8;
+    var buf: [64]f32 = undefined;
+    for (&buf, 0..) |*v, i| v.* = @floatFromInt(1000 + i);
+    const x = mlx.mlx_array_new_data(&buf, &[_]c_int{ rows, 8 }, 2, mlx.mlx_dtype.float32);
+    defer _ = mlx.mlx_array_free(x);
+    const same = try videoRowsForDecode(x, 0, 0, true, true, s);
+    defer {
+        if (same.ctx != x.ctx) _ = mlx.mlx_array_free(same);
+    }
+    try testing.expect(same.ctx == x.ctx);
+    try expectSameF32ArrayBytes(x, same, s);
+    const sliced = try videoRowsForDecode(x, 2, 2, false, false, s);
+    defer _ = mlx.mlx_array_free(sliced);
+    try testing.expectEqual(@as(c_int, 4), mlx.getShape(sliced)[0]);
+    try testing.expect(sliced.ctx != x.ctx);
+}
+
+test "minimax h3: pin noise blend spans a 56-frame audio pin" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const a = testing.allocator;
+    const pin_t = overlapAudioLatentT(56);
+    try testing.expect(pin_t > 32);
+    const rows: c_int = @intCast(pin_t * 2);
+    const dim: c_int = 4;
+    const pin_buf = try a.alloc(f32, @intCast(rows * dim));
+    defer a.free(pin_buf);
+    const noise_buf = try a.alloc(f32, @intCast(rows * dim));
+    defer a.free(noise_buf);
+    @memset(pin_buf, 1.0);
+    @memset(noise_buf, 0.0);
+    const pin = mlx.mlx_array_new_data(pin_buf.ptr, &[_]c_int{ rows, dim }, 2, mlx.mlx_dtype.float32);
+    const noise = mlx.mlx_array_new_data(noise_buf.ptr, &[_]c_int{ rows, dim }, 2, mlx.mlx_dtype.float32);
+    defer _ = mlx.mlx_array_free(noise);
+    const out = try blendPinRowsWithNoise(a, pin, noise, .prefix, pin_t, 2, .audio_packed, 0.4, s);
+    defer _ = mlx.mlx_array_free(out);
+    try testing.expectEqual(rows, mlx.getShape(out)[0]);
+    const l_inner = try readRowAtF32(out, pin_t - 1, 0, s);
+    const r_outer = try readRowAtF32(out, pin_t, 0, s);
+    const l_scale = pinNoiseScale(.prefix, pin_t - 1, pin_t, 0.4);
+    const r_scale = pinNoiseScale(.prefix, 0, pin_t, 0.4);
+    try testing.expect(l_scale < r_scale);
+    try testing.expectApproxEqAbs(1.0, l_inner, 1e-5);
+    try testing.expectApproxEqAbs(1.0 - r_scale, r_outer, 1e-5);
+}
+
+test "minimax h3: pin noise on 64x32 canvas groups spatial rows per frame" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const a = testing.allocator;
+    const lat_h: u32 = 64 / VAE_SPATIAL;
+    const lat_w: u32 = 32 / VAE_SPATIAL;
+    const frame_rows_u: u32 = (lat_h / PATCH_H) * (lat_w / PATCH_W);
+    try testing.expectEqual(@as(u32, 2), frame_rows_u);
+    const pin_t: u32 = 3;
+    const rows: c_int = @intCast(pin_t * frame_rows_u);
+    const dim: c_int = 8;
+    const pin_buf = try a.alloc(f32, @intCast(rows * dim));
+    defer a.free(pin_buf);
+    const noise_buf = try a.alloc(f32, @intCast(rows * dim));
+    defer a.free(noise_buf);
+    @memset(pin_buf, 1.0);
+    @memset(noise_buf, 0.0);
+    const pin = mlx.mlx_array_new_data(pin_buf.ptr, &[_]c_int{ rows, dim }, 2, mlx.mlx_dtype.float32);
+    const noise = mlx.mlx_array_new_data(noise_buf.ptr, &[_]c_int{ rows, dim }, 2, mlx.mlx_dtype.float32);
+    defer _ = mlx.mlx_array_free(noise);
+    const out = try blendPinRowsWithNoise(a, pin, noise, .prefix, pin_t, frame_rows_u, .video_spatial, 0.4, s);
+    defer _ = mlx.mlx_array_free(out);
+    try testing.expectEqual(rows, mlx.getShape(out)[0]);
+    const v_scale = pinNoiseScale(.prefix, 1, pin_t, 0.4);
+    try testing.expect(v_scale > 0);
+    try testing.expectApproxEqAbs(1.0 - v_scale, try readRowAtF32(out, 2, 0, s), 1e-5);
+    try testing.expectApproxEqAbs(1.0 - v_scale, try readRowAtF32(out, 3, 0, s), 1e-5);
+    const pin_audio = try a.alloc(f32, @intCast(rows * dim));
+    defer a.free(pin_audio);
+    const noise_audio = try a.alloc(f32, @intCast(rows * dim));
+    defer a.free(noise_audio);
+    @memset(pin_audio, 1.0);
+    @memset(noise_audio, 0.0);
+    const pin_a = mlx.mlx_array_new_data(pin_audio.ptr, &[_]c_int{ rows, dim }, 2, mlx.mlx_dtype.float32);
+    const noise_a = mlx.mlx_array_new_data(noise_audio.ptr, &[_]c_int{ rows, dim }, 2, mlx.mlx_dtype.float32);
+    defer _ = mlx.mlx_array_free(noise_a);
+    const out_a = try blendPinRowsWithNoise(a, pin_a, noise_a, .prefix, pin_t, frame_rows_u, .audio_packed, 0.4, s);
+    defer _ = mlx.mlx_array_free(out_a);
+    try testing.expectApproxEqAbs(1.0, try readRowAtF32(out_a, 2, 0, s), 1e-5);
+    try testing.expectApproxEqAbs(1.0 - pinNoiseScale(.prefix, 0, pin_t, 0.4), try readRowAtF32(out_a, 3, 0, s), 1e-5);
+}
+
+test "minimax h3: pin noise audio 5-frame overlap keeps per-channel ramp" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const a = testing.allocator;
+    const pin_t = overlapAudioLatentT(5);
+    try testing.expectEqual(@as(u32, 8), pin_t);
+    const rows: c_int = @intCast(pin_t * 2);
+    const dim: c_int = 4;
+    const pin_buf = try a.alloc(f32, @intCast(rows * dim));
+    defer a.free(pin_buf);
+    const noise_buf = try a.alloc(f32, @intCast(rows * dim));
+    defer a.free(noise_buf);
+    @memset(pin_buf, 1.0);
+    @memset(noise_buf, 0.0);
+    const pin = mlx.mlx_array_new_data(pin_buf.ptr, &[_]c_int{ rows, dim }, 2, mlx.mlx_dtype.float32);
+    const noise = mlx.mlx_array_new_data(noise_buf.ptr, &[_]c_int{ rows, dim }, 2, mlx.mlx_dtype.float32);
+    defer _ = mlx.mlx_array_free(noise);
+    const out = try blendPinRowsWithNoise(a, pin, noise, .prefix, pin_t, 2, .audio_packed, 0.4, s);
+    defer _ = mlx.mlx_array_free(out);
+    try testing.expectApproxEqAbs(1.0, try readRowAtF32(out, pin_t - 1, 0, s), 1e-5);
+    try testing.expectApproxEqAbs(1.0 - pinNoiseScale(.prefix, 0, pin_t, 0.4), try readRowAtF32(out, pin_t, 0, s), 1e-5);
+}
+
+test "minimax h3: staggered audio pin locks keep stereo channel order" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const a = testing.allocator;
+    const audio_t: u32 = 10;
+    const pin_t: u32 = 3;
+    const mid_t: u32 = audio_t - pin_t - pin_t;
+    try testing.expect(mid_t > 2);
+    const row_n: c_int = @intCast(audio_t * 2);
+    const dim: c_int = 4;
+    const buf = try a.alloc(f32, @intCast(row_n * dim));
+    defer a.free(buf);
+    const row_n_u: usize = @intCast(row_n);
+    const dim_u: usize = @intCast(dim);
+    for (0..row_n_u) |row| {
+        for (0..dim_u) |col| buf[row * dim_u + col] = @as(f32, @floatFromInt(row)) * 10 + @as(f32, @floatFromInt(col));
+    }
+    const pin_row_n: c_int = @intCast(pin_t * 2);
+    const pre_buf = try a.alloc(f32, @intCast(pin_row_n * dim));
+    defer a.free(pre_buf);
+    const suf_buf = try a.alloc(f32, @intCast(pin_row_n * dim));
+    defer a.free(suf_buf);
+    const pin_row_n_u: usize = @intCast(pin_row_n);
+    for (0..pin_row_n_u) |row| {
+        for (0..dim_u) |col| {
+            pre_buf[row * dim_u + col] = 5000 + @as(f32, @floatFromInt(row)) * 10 + @as(f32, @floatFromInt(col));
+            suf_buf[row * dim_u + col] = 6000 + @as(f32, @floatFromInt(row)) * 10 + @as(f32, @floatFromInt(col));
+        }
+    }
+    const ax = mlx.mlx_array_new_data(buf.ptr, &[_]c_int{ row_n, dim }, 2, mlx.mlx_dtype.float32);
+    defer _ = mlx.mlx_array_free(ax);
+    const pin_pre = mlx.mlx_array_new_data(pre_buf.ptr, &[_]c_int{ pin_row_n, dim }, 2, mlx.mlx_dtype.float32);
+    defer _ = mlx.mlx_array_free(pin_pre);
+    const pin_suf = mlx.mlx_array_new_data(suf_buf.ptr, &[_]c_int{ pin_row_n, dim }, 2, mlx.mlx_dtype.float32);
+    defer _ = mlx.mlx_array_free(pin_suf);
+    const mid_l_base: usize = pin_t * 2;
+    const mid_r_base: usize = mid_l_base + mid_t;
+    const suf_base: usize = (pin_t + mid_t) * 2;
+    const dummy_v1 = mlx.mlx_array_new_data(&[_]f32{0}, &[_]c_int{1, 1}, 2, mlx.mlx_dtype.float32);
+    const ax_s1 = try contig(ax, s);
+    const at_s1 = try restorePinnedLatentStep(dummy_v1, ax_s1, 1, null, null, 0, 0, pin_pre, pin_suf, pin_t, pin_t, audio_t, 2, 1, s);
+    defer _ = mlx.mlx_array_free(at_s1[0]);
+    defer _ = mlx.mlx_array_free(at_s1[1]);
+    try testing.expectEqual(@as(f32, 0), try readRowAtF32(at_s1[1], 0, 0, s));
+    try testing.expectEqual(@as(f32, @floatFromInt(@as(usize, pin_t - 1) * 10)), try readRowAtF32(at_s1[1], pin_t - 1, 0, s));
+    try testing.expectEqual(@as(f32, @floatFromInt((pin_t * 2 - 1) * 10)), try readRowAtF32(at_s1[1], pin_t * 2 - 1, 0, s));
+    try testing.expect(try readRowAtF32(at_s1[1], 0, 0, s) != 5000);
+    try testing.expectEqual(@as(f32, @floatFromInt(mid_l_base * 10)), try readRowAtF32(at_s1[1], mid_l_base, 0, s));
+    try testing.expectEqual(@as(f32, @floatFromInt(mid_r_base * 10)), try readRowAtF32(at_s1[1], mid_r_base, 0, s));
+    try testing.expectEqual(@as(f32, 6000), try readRowAtF32(at_s1[1], suf_base, 0, s));
+    const dummy_v2 = mlx.mlx_array_new_data(&[_]f32{0}, &[_]c_int{1, 1}, 2, mlx.mlx_dtype.float32);
+    const ax_s2 = try contig(ax, s);
+    const at_s2 = try restorePinnedLatentStep(dummy_v2, ax_s2, 2, null, null, 0, 0, pin_pre, pin_suf, pin_t, pin_t, audio_t, 2, 1, s);
+    defer _ = mlx.mlx_array_free(at_s2[0]);
+    defer _ = mlx.mlx_array_free(at_s2[1]);
+    try testing.expectEqual(@as(f32, 5000), try readRowAtF32(at_s2[1], 0, 0, s));
+    try testing.expectEqual(@as(f32, 5000 + @as(f32, @floatFromInt(@as(usize, pin_t - 1) * 10))), try readRowAtF32(at_s2[1], pin_t - 1, 0, s));
+    try testing.expectEqual(@as(f32, 5000 + @as(f32, @floatFromInt((pin_t * 2 - 1) * 10))), try readRowAtF32(at_s2[1], pin_t * 2 - 1, 0, s));
+    try testing.expectEqual(@as(f32, @floatFromInt(mid_l_base * 10)), try readRowAtF32(at_s2[1], mid_l_base, 0, s));
+    try testing.expectEqual(@as(f32, 6000), try readRowAtF32(at_s2[1], suf_base, 0, s));
+    try testing.expectEqual(@as(f32, 6000 + @as(f32, @floatFromInt((pin_t * 2 - 1) * 10))), try readRowAtF32(at_s2[1], suf_base + pin_t * 2 - 1, 0, s));
+}
+
+fn readRowAtF32(x: mlx.mlx_array, row: usize, col: usize, stream: mlx.mlx_stream) !f32 {
+    const c = try contig(x, stream);
+    defer _ = mlx.mlx_array_free(c);
+    try mlx.check(mlx.mlx_array_eval(c));
+    const raw = mlx.mlx_array_data_float32(c) orelse return error.NoData;
+    const width: usize = @intCast(mlx.getShape(c)[1]);
+    return raw[row * width + col];
+}
+
+test "minimax h3: late audio pin is not overwritten by carried-audio refine" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    try testing.expect(!audioRefineCarryOk(1, true, false, 2, 0));
+    try testing.expect(audioRefineCarryOk(2, true, false, 2, 0));
+    const audio_t: u32 = 6;
+    const pin_t: u32 = 2;
+    var buf = [_]f32{ 9, 9, 9, 9, 50, 50, 51, 51, 52, 52, 53, 53, 70, 70, 71, 71, 72, 72, 73, 73, 74, 74, 75, 75 };
+    const ax = mlx.mlx_array_new_data(&buf, &[_]c_int{ @intCast(audio_t * 2), 1 }, 2, mlx.mlx_dtype.float32);
+    defer _ = mlx.mlx_array_free(ax);
+    const ax_copy = try contig(ax, s);
+    const pin_buf = [_]f32{ 3, 4 };
+    const pin_pre = mlx.mlx_array_new_data(&pin_buf, &[_]c_int{ 2, 1 }, 2, mlx.mlx_dtype.float32);
+    defer _ = mlx.mlx_array_free(pin_pre);
+    const dv = mlx.mlx_array_new_data(&[_]f32{0}, &[_]c_int{1, 1}, 2, mlx.mlx_dtype.float32);
+    const out = try restorePinnedLatentStep(dv, ax_copy, 2, null, null, 0, 0, pin_pre, null, pin_t, 0, audio_t, 2, 0, s);
+    defer _ = mlx.mlx_array_free(out[0]);
+    defer _ = mlx.mlx_array_free(out[1]);
+    try testing.expectEqual(@as(f32, 3), try readRow0F32(out[1], s));
+}
+
+test "minimax h3: video pin rows win when carry runs before pin restore" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const pin_n: c_int = 1;
+    var carry_buf = [_]f32{ 500, 500, 888, 888 };
+    var pin_buf = [_]f32{ 0, 0 };
+    const carry = mlx.mlx_array_new_data(&carry_buf, &[_]c_int{ 2, 2 }, 2, mlx.mlx_dtype.float32);
+    defer _ = mlx.mlx_array_free(carry);
+    const pin = mlx.mlx_array_new_data(&pin_buf, &[_]c_int{ pin_n, 2 }, 2, mlx.mlx_dtype.float32);
+    defer _ = mlx.mlx_array_free(pin);
+    const ax = try contig(carry, s);
+    defer _ = mlx.mlx_array_free(ax);
+    const vx = try contig(carry, s);
+    const good = try restorePinnedLatentStep(vx, ax, 0, pin, null, pin_n, 0, null, null, 0, 0, 0, 0, 0, s);
+    defer _ = mlx.mlx_array_free(good[0]);
+    try testing.expectEqual(@as(f32, 0), try readRow0F32(good[0], s));
+    var wrong_v = try prependPinnedRows(try contig(carry, s), pin, pin_n, s);
+    try testing.expectEqual(@as(f32, 0), try readRow0F32(wrong_v, s));
+    _ = mlx.mlx_array_free(wrong_v);
+    wrong_v = try contig(carry, s);
+    defer _ = mlx.mlx_array_free(wrong_v);
+    try testing.expectEqual(@as(f32, 500), try readRow0F32(wrong_v, s));
+}
+
+test "minimax h3: pin output false drops exactly the pin spans from latent T" {
+    const shape = temporalShape(73);
+    const k = overlapVideoLatentT(22);
+    const pin_a = overlapAudioLatentT(22);
+    try testing.expectEqual(shape.latent_t - k, outputVideoLatentT(shape.latent_t, k, k, false, true));
+    try testing.expectEqual(shape.latent_t - k, outputVideoLatentT(shape.latent_t, k, k, true, false));
+    try testing.expectEqual(shape.latent_t - k - k, outputVideoLatentT(shape.latent_t, k, k, false, false));
+    try testing.expectEqual(shape.audio_t - pin_a - pin_a, outputAudioLatentT(shape.audio_t, pin_a, pin_a, false, false));
+}
+
+test "minimax h3: pin advanced request validators name the refusal" {
+    try testing.expectEqualStrings("latent_pin_noise requires latent pins", latentPinAdvancedRequestError(0, 0, true, true, 0.2, 0, 0, 1, 2).?);
+    try testing.expectEqualStrings("latent_prefix_output:false requires latent_prefix_frames", latentPinAdvancedRequestError(0, 0, false, true, 0, 0, 22, 1, 2).?);
+    try testing.expectEqualStrings("latent_suffix_from_step must be less than the sampling schedule length", latentPinAdvancedRequestError(0, 2, true, true, 0, 22, 22, 1, 2).?);
+    try testing.expectEqualStrings("latent_prefix_from_step and latent_suffix_from_step cannot be used with chain_windows > 1", latentPinAdvancedRequestError(1, 0, true, true, 0, 22, 0, 2, 4).?);
+    try testing.expect(latentPinAdvancedRequestError(0, 0, true, true, 0, 22, 0, 1, 4) == null);
+    try testing.expect(latentPinAdvancedRequestError(4, 0, true, true, 0, 22, 0, 1, 7) == null);
+    try testing.expectEqualStrings("latent_prefix_from_step must be less than the sampling schedule length", latentPinAdvancedRequestError(7, 0, true, true, 0, 22, 0, 1, 7).?);
+    try testing.expectEqualStrings("latent_prefix_frames requires chain_windows > 1", latentPrefixRequestError(22, 1, 56, true, false).?);
+    try testing.expectEqualStrings("latent_suffix_frames requires latent_suffix_path", latentSuffixRequestError(22, 1, 56, true, false).?);
+    try testing.expectEqualStrings("latent prefix/suffix pins with references require an FL2VA+REF2VA hybrid pack", refCompatError(true, 1, 22, 0, false).?);
+    try testing.expect(refCompatError(true, 1, 22, 0, true) == null);
+    try testing.expectEqualStrings("chained windows cannot be used with references or ref_mod_paths", refCompatError(true, 2, 22, 0, true).?);
+}
+
+test "minimax h3: ref_mod_paths mix and presentation gates" {
+    try testing.expectEqualStrings("do not mix 'ref_mod_paths' with ref_images", refModMixError(true, true).?);
+    try testing.expect(refModMixError(true, false) == null);
+    try testing.expect(refModLatentPresentationNeedsAudioLabel(true, .audio));
+    try testing.expect(!refModLatentPresentationNeedsAudioLabel(true, .video));
+    try testing.expect(refModLatentPresentationSkipsQwenVision(true, .image));
+    try testing.expect(!refModLatentPresentationSkipsQwenVision(false, .image));
+}
+
+test "minimax h3: audio RefMods seed live ref_audios ordinals" {
+    const a = testing.allocator;
+    const audios = [_]RefInput{.{ .kind = .audio, .audio_samples = 16000 }};
+    var res = switch (try resolveRefs(a, &.{}, &.{}, &audios, 864, 480, .match, RefLimits.generation, 1)) {
+        .ok => |r| r,
+        .reject => return error.TestUnexpectedResult,
+    };
+    defer res.deinit();
+    try testing.expectEqual(@as(u32, 2), res.refs[0].ordinal);
+    var label_buf: [32]u8 = undefined;
+    try testing.expectEqualStrings("<Audio 1>: ", try h3v.labelFor(&label_buf, .audio, 1));
+    try testing.expectEqualStrings("<Audio 2>: ", try h3v.labelFor(&label_buf, .audio, 2));
+
+    var res2 = switch (try resolveRefs(a, &.{}, &.{}, &audios, 864, 480, .match, RefLimits.generation, 2)) {
+        .ok => |r| r,
+        .reject => return error.TestUnexpectedResult,
+    };
+    defer res2.deinit();
+    try testing.expectEqual(@as(u32, 3), res2.refs[0].ordinal);
+    try testing.expectEqualStrings("<Audio 3>: ", try h3v.labelFor(&label_buf, .audio, 3));
+
+    var res0 = switch (try resolveRefs(a, &.{}, &.{}, &audios, 864, 480, .match, RefLimits.generation, 0)) {
+        .ok => |r| r,
+        .reject => return error.TestUnexpectedResult,
+    };
+    defer res0.deinit();
+    try testing.expectEqual(@as(u32, 1), res0.refs[0].ordinal);
+    try testing.expect(res0.refs[0].ordinal != 3);
+}
+
+test "minimax h3: audio ordinal base respects MAX_REF_AUDIOS cap" {
+    const a = testing.allocator;
+    const audios = [_]RefInput{.{ .kind = .audio, .audio_samples = 8000 }};
+    switch (try resolveRefs(a, &.{}, &.{}, &audios, 864, 480, .match, RefLimits.generation, 3)) {
+        .ok => return error.TestUnexpectedResult,
+        .reject => |why| try testing.expectEqual(RefReject.too_many_audios, why),
+    }
+    try testing.expect(refCompatError(true, 1, 0, 0, true) == null);
+    try testing.expectEqualStrings("a first-frame anchor cannot combine with a prefix pin — the pin owns the window's opening", keyframeSidecarBindingError(true, false, true, false).?);
+    try testing.expect(latentPinWindowError(22, 0, 56) == null);
+    try testing.expect(isLegalLatentPrefixFrames(22));
+    try testing.expect(!isLegalLatentPrefixFrames(17));
 }
 
 test "minimax h3: addSlot sums every attached adapter onto the base output" {
@@ -7699,6 +11231,122 @@ test "minimax h3: wantedLoras names what is missing or too many" {
     try std.testing.expectEqual(@as(usize, 0), try wantedLoras(testPaths(null), base, &ps, &sc));
 }
 
+test "minimax h3: refine sigma list and start-sigma map" {
+    try testing.expectEqualStrings("refine_sigmas needs at least two values ending at 0", refineSigmasError(&.{0.9}).?);
+    try testing.expectEqualStrings("refine_sigmas must end at 0", refineSigmasError(&.{ 0.9, 0.5 }).?);
+    try testing.expectEqualStrings("refine_sigmas must be strictly descending", refineSigmasError(&.{ 0.5, 0.9, 0 }).?);
+    try testing.expect(refineSigmasError(&.{ 0.9035, 0.6316, 0.3158, 0 }) == null);
+    const a = testing.allocator;
+    const sched = try refineScheduleFromStart(a, 0.9035, 3, SIGMA_SHIFT_VIDEO);
+    defer a.free(sched);
+    try testing.expectEqual(@as(usize, 4), sched.len);
+    try testing.expectApproxEqAbs(@as(f64, 0.9035), sched[0], 1e-12);
+    try testing.expectEqual(@as(f64, 0), sched[sched.len - 1]);
+    try testing.expect(refineRequestError(true, false, true, 1, false, false, false, false) == null);
+    try testing.expectEqualStrings("latent_upscale requires latent_init_path", refineRequestError(false, true, true, 1, false, false, false, false).?);
+    try testing.expectEqualStrings("latent refine does not support chain_windows > 1", refineRequestError(true, false, true, 2, false, false, false, false).?);
+    try testing.expectEqualStrings("latent refine with references requires an FL2VA+REF2VA hybrid pack", refineRequestError(true, false, true, 1, true, false, false, false).?);
+    try testing.expect(refineRequestError(true, false, true, 1, true, true, false, false) == null);
+    // A two-time pack samples only its trained (t, r) grid, so a refine ladder is untrained there.
+    try testing.expectEqualStrings("latent refine is not a two-time pack's trained step grid — omit refine on this pack", refineRequestError(true, false, true, 1, false, false, false, true).?);
+    try testing.expect(refineRequestError(false, false, true, 1, false, false, false, true) == null);
+    try testing.expect(refinePinGeometryError("latent_prefix_path", 4, 4, 2, 9, 5, 64, 64) == null);
+    try testing.expectEqualStrings("'latent_prefix_path' canvas must match the refine canvas (latent H×W × 16 = width×height)", refinePinGeometryError("latent_prefix_path", 2, 2, 2, 9, 5, 64, 64).?);
+    try testing.expectEqualStrings("'latent_suffix_path' holds fewer latent frames than its pin needs", refinePinGeometryError("latent_suffix_path", 4, 4, 1, 1, 22, 64, 64).?);
+    try testing.expect(refineInitGeometryError(5, 24, temporalShape(5).latent_t, 4, 4, temporalShape(5).audio_t, 64, 64, 5) == null);
+    try testing.expect(refineInitGeometryError(5, 24, 1, 8, 4, 1, 64, 64, 5) != null);
+    try testing.expectEqualStrings("latent_mask_path requires latent_init_path", editMaskRequestError(true, false, 1, null).?);
+    try testing.expectEqualStrings("latent refine edit mask does not support chain_windows > 1", editMaskRequestError(true, true, 2, null).?);
+    try testing.expectEqualStrings("'mask_hold' must be \"clean\" or \"noisy\"", editMaskRequestError(true, true, 1, "bad").?);
+    try testing.expect(refineMaskGeometryError(2, 2, 2, 2, 4, 4) == null);
+    try testing.expectEqualStrings("'latent_mask_path' frame count must match latent_init_path", refineMaskGeometryError(1, 2, 2, 2, 4, 4).?);
+    try testing.expectEqualStrings("'latent_mask_path' mask values must be 0 or 1 unless mask_feather is set", latentMaskBinaryError(&.{0.5}, 0).?);
+    const ao_sig = try audioOnlySigmas(a);
+    defer a.free(ao_sig);
+    try testing.expectEqual(@as(usize, 10), ao_sig.len);
+    try testing.expectEqual(@as(f64, 0), ao_sig[ao_sig.len - 1]);
+    const ao_shape = temporalShape(39);
+    try testing.expectEqualStrings("audio_only requires latent_init_path", audioOnlyRequestError(true, false, 1, 0, 0, false, &.{}, ao_shape.audio_t).?);
+    try testing.expectEqualStrings("audio_only does not support chain_windows > 1", audioOnlyRequestError(true, true, 2, 0, 0, false, &.{}, ao_shape.audio_t).?);
+    try testing.expectEqualStrings("audio_only does not support latent_prefix_frames or latent_suffix_frames — use audio_hold for held audio tails", audioOnlyRequestError(true, true, 1, 5, 0, false, &.{}, ao_shape.audio_t).?);
+    try testing.expectEqualStrings("audio_hold range extends past the init's audio_latent T — indices are inclusive latent-frame slots 0..T-1", audioOnlyRequestError(true, true, 1, 0, 0, false, &.{.{ .start = 0, .end = ao_shape.audio_t }}, ao_shape.audio_t).?);
+    const hold = audioHoldLatentTRange(0, 10);
+    try testing.expectEqual(@as(u32, 0), hold.lo);
+    try testing.expectEqual(@as(u32, 11), hold.hi);
+}
+
+test "minimax h3: mask-held target rows ride the visual conditioning timestep" {
+    const a = testing.allocator;
+    var l = try PackedLayout.init(a, 4, 1, 4, 4, 0, &.{}, 5);
+    defer l.deinit();
+    const tags = try maskHoldTagsFromData(a, &.{ 1, 1, 0, 0 });
+    l.video_hold_tags = tags;
+    var p = try buildTimestepPlan(a, &l, 0.5, SIGMA_SHIFT_VIDEO, SIGMA_SHIFT_AUDIO, .{}, null);
+    defer p.deinit();
+    const vseg = l.videoSegment();
+    for (p.runs) |r| {
+        if (r.start < vseg.start or r.end > vseg.end) continue;
+        const t = p.unique_t[r.mod_row / 3].t;
+        var hold = true;
+        for (r.start..r.end) |row| {
+            if (tags[row - vseg.start] == 0) {
+                hold = false;
+                break;
+            }
+        }
+        if (hold) try testing.expectEqual(VISUAL_COND_TIMESTEP, t) else try testing.expectEqual(@as(f64, 0.5), t);
+    }
+}
+
+test "minimax h3: clean mask hold matches the init on held rows before step 0" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var buf: [384]f32 = undefined;
+    for (&buf, 0..) |*v, i| v.* = @floatFromInt(i);
+    const vshape = [_]c_int{ 1, 24, 1, 4, 4 };
+    const init = mlx.mlx_array_new_data(&buf, &vshape, 5, .float32);
+    defer _ = mlx.mlx_array_free(init);
+    const z = try patchifyVideo(init, s);
+    defer _ = mlx.mlx_array_free(z);
+    const pd: c_int = @intCast(mlx.getShape(z)[1]);
+    const eps = try randomNormal(&[_]c_int{ 4, pd }, 7, .float32, s);
+    defer _ = mlx.mlx_array_free(eps);
+    const mbuf = [_]f32{ 0, 0, 1, 1 };
+    const mshape = [_]c_int{ 1, 2, 2 };
+    const mask = mlx.mlx_array_new_data(@constCast(&mbuf), &mshape, 3, .float32);
+    defer _ = mlx.mlx_array_free(mask);
+    const x = try maskedRefineVideoInit(z, eps, mask, 0.5, .clean, 1, 4, 4, s);
+    defer _ = mlx.mlx_array_free(x);
+    const z_hold = try sliceRows(z, 0, 2, s);
+    defer _ = mlx.mlx_array_free(z_hold);
+    const x_hold = try sliceRows(x, 0, 2, s);
+    defer _ = mlx.mlx_array_free(x_hold);
+    var same = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(same);
+    try mlx.check(mlx.mlx_array_equal(&same, z_hold, x_hold, false, s));
+    try mlx.check(mlx.mlx_array_eval(same));
+    var eq = false;
+    try mlx.check(mlx.mlx_array_item_bool(&eq, same));
+    try testing.expect(eq);
+}
+
+test "minimax h3: start-sigma noise mix is (1-σ)·z + σ·noise" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const z = mlx.mlx_array_new_float(2);
+    defer _ = mlx.mlx_array_free(z);
+    const n = mlx.mlx_array_new_float(8);
+    defer _ = mlx.mlx_array_free(n);
+    const y = try mixInit(z, n, 0.25, s);
+    defer _ = mlx.mlx_array_free(y);
+    try mlx.check(mlx.mlx_array_eval(y));
+    var v: f32 = 0;
+    try mlx.check(mlx.mlx_array_item_float32(&v, y));
+    try testing.expectApproxEqAbs(@as(f32, 0.75 * 2 + 0.25 * 8), v, 1e-5);
+}
+
 /// Random bf16 normal of `shape`.
 fn glueRand(shape: []const c_int, seed: u64, scale: f32, s: S) !mlx.mlx_array {
     var key = mlx.mlx_array_new();
@@ -7827,8 +11475,7 @@ test "minimax h3: a two-time plan keys rows by (t, r), so video and audio stay a
     defer l.deinit();
     // Step 0: both clocks start at t = 0 but aim at different endpoints; the keyframe stays put (r == t).
     const next = 0.98265594;
-    var p = try buildTimestepPlan(a, &l, 1.0, SIGMA_SHIFT_VIDEO, SIGMA_SHIFT_AUDIO, .{ .endpoint = next });
-    defer p.deinit();
+    var p = try buildTimestepPlan(a, &l, 1.0, SIGMA_SHIFT_VIDEO, SIGMA_SHIFT_AUDIO, .{ .endpoint = next }, null);    defer p.deinit();
     try testing.expectEqual(@as(usize, 3), p.n_unique);
     const video = p.unique_t[p.timestepRow(l.videoSegment())];
     const audio = p.unique_t[p.timestepRow(l.audioSegment())];
@@ -7839,8 +11486,7 @@ test "minimax h3: a two-time plan keys rows by (t, r), so video and audio stay a
     try testing.expectApproxEqAbs(1.0 - timeShiftSigma(next, SIGMA_SHIFT_VIDEO, SIGMA_SHIFT_AUDIO), audio.r, 1e-12);
     try testing.expectEqual(cond.t, cond.r);
     // Without an endpoint the same step has one row fewer: the base model's two streams share t = 0.
-    var q = try buildTimestepPlan(a, &l, 1.0, SIGMA_SHIFT_VIDEO, SIGMA_SHIFT_AUDIO, .{});
-    defer q.deinit();
+    var q = try buildTimestepPlan(a, &l, 1.0, SIGMA_SHIFT_VIDEO, SIGMA_SHIFT_AUDIO, .{}, null);    defer q.deinit();
     try testing.expectEqual(@as(usize, 2), q.n_unique);
 }
 
@@ -7852,8 +11498,7 @@ test "minimax h3: a two-time FL2VA plan holds both keyframes at r == t over the 
     const sigmas = try gridSchedule(a, &grid, 12.0);
     defer a.free(sigmas);
     for (0..grid.len - 1) |i| {
-        var p = try buildTimestepPlan(a, &l, sigmas[i], 12.0, 3.0, .{ .endpoint = sigmas[i + 1] });
-        defer p.deinit();
+        var p = try buildTimestepPlan(a, &l, sigmas[i], 12.0, 3.0, .{ .endpoint = sigmas[i + 1] }, null);        defer p.deinit();
         const video = p.unique_t[p.timestepRow(l.videoSegment())];
         try testing.expectApproxEqAbs(1.0 - sigmas[i + 1], video.r, 1e-12);
         for (l.segments, p.runs) |seg, run| if (seg.kind == .cond) {
@@ -7872,14 +11517,14 @@ test "minimax h3: a two-time schedule table holds every step's pairs and each st
     const sigmas = try gridSchedule(a, &grid, 12.0);
     defer a.free(sigmas);
     try testing.expectApproxEqAbs(@as(f64, 0.98265594), sigmas[1], 1e-6);
-    const ts = try collectScheduleTs(a, &l, sigmas, 12.0, 3.0, .{}, true);
+    const ts = try collectScheduleTs(a, &l, sigmas, 12.0, 3.0, .{}, true, false);
     defer a.free(ts);
     try testing.expectEqual(@as(usize, 12), ts.len);
     for (0..6) |i| {
         const clock: StepClock = .{ .endpoint = sigmas[i + 1] };
-        var local = try buildTimestepPlan(a, &l, sigmas[i], 12.0, 3.0, clock);
+        var local = try buildTimestepPlan(a, &l, sigmas[i], 12.0, 3.0, clock, null);
         defer local.deinit();
-        var g = try buildTimestepPlanGlobal(a, &l, sigmas[i], 12.0, 3.0, clock, ts);
+        var g = try buildTimestepPlanGlobal(a, &l, sigmas[i], 12.0, 3.0, clock, ts, null);
         defer g.deinit();
         for (local.runs, g.runs) |lr, gr| try testing.expect(local.unique_t[lr.mod_row / 3].eql(ts[gr.mod_row / 3]));
     }
@@ -8076,8 +11721,7 @@ test "minimax h3 flash parity: one DiT forward matches the stable-diffusion.cpp 
         for (t32, tags) |x, *t| t.* = @intFromFloat(x);
         layout.text_tags = tags;
     }
-    var plan = try buildTimestepPlan(a, &layout, sigma, SIGMA_SHIFT_VIDEO, SIGMA_SHIFT_AUDIO, .{ .endpoint = next });
-    defer plan.deinit();
+    var plan = try buildTimestepPlan(a, &layout, sigma, SIGMA_SHIFT_VIDEO, SIGMA_SHIFT_AUDIO, .{ .endpoint = next }, null);    defer plan.deinit();
     const refined = try model.refineText(ctx, s);
     defer _ = mlx.mlx_array_free(refined);
     var rope = try buildRope(a, &layout, model.inv_freq, .bfloat16, s);
@@ -8145,4 +11789,9 @@ test "minimax h3: an init clip starts at (1 - sigma) * x0 + sigma * noise, the p
         try testing.expectApproxEqAbs(timeShiftSigma(sv, SIGMA_SHIFT_VIDEO, SIGMA_SHIFT_AUDIO), audioSigmaAt(sv, 1.0, SIGMA_SHIFT_VIDEO, SIGMA_SHIFT_AUDIO), 1e-12);
     }
     try testing.expectApproxEqAbs(@as(f64, 1.0), audioSigmaAt(1.0, 1.0, SIGMA_SHIFT_VIDEO, SIGMA_SHIFT_AUDIO), 1e-12);
+}
+
+test "minimax_h3 snap encode frames down" {
+    try std.testing.expectEqual(@as(?u32, 22), snapEncodeFrames(38));
+    try std.testing.expectEqual(@as(?u32, null), snapEncodeFrames(4));
 }

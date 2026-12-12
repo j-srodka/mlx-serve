@@ -61,6 +61,12 @@ pub const FRAME_OVERLAP: u32 = if (TOKEN_OVERLAP * VAE_RATIO_T > FRAME_PRE_PADDI
 else
     0;
 
+/// Fizgig still decode. One latent token is repeated into the VAE's 5-token
+/// training group and pixel frame 3 is kept, just past the causal lead-in.
+/// A lone token normalizes its coordinates over T=1 and comes back banded.
+pub const STILL_GROUP: u32 = TOKENS_CHUNK_SIZE;
+pub const STILL_KEEP: u32 = FRAME_PRE_PADDING;
+
 pub const IMAGENET_MEAN = [3]f32{ 0.485, 0.456, 0.406 };
 pub const IMAGENET_STD = [3]f32{ 0.229, 0.224, 0.225 };
 
@@ -816,6 +822,22 @@ fn decodeSpatial(dec: *const Decoder, z: mlx.mlx_array, alloc: std.mem.Allocator
     return outp;
 }
 
+/// Repeat a T=1 latent into a 5-token group, decode, keep pixel frame 3.
+fn decodeStill(dec: *const Decoder, z: mlx.mlx_array, alloc: std.mem.Allocator, s: S) !mlx.mlx_array {
+    var group = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_repeat_axis(&group, z, @intCast(STILL_GROUP), 2, s));
+    defer _ = mlx.mlx_array_free(group);
+    const raw = try decodeSpatial(dec, group, alloc, s);
+    defer _ = mlx.mlx_array_free(raw);
+    const nframes: u32 = @intCast(mlx.getShape(raw)[2]);
+    if (nframes <= STILL_KEEP) return error.StillDecodeShort;
+    const frame = try sliceAxis(raw, 2, @intCast(STILL_KEEP), @intCast(STILL_KEEP + 1), s);
+    defer _ = mlx.mlx_array_free(frame);
+    const cl = try unitPixels(frame, &[_]c_int{ 1, 3, 1, 1, 1 }, s);
+    defer _ = mlx.mlx_array_free(cl);
+    return unitToPm1(cl, s);
+}
+
 /// Normalized latents [1,C,T,H,W] -> what the ViT reads: `z * std + mean`, then the 1x1x1 post-quant mix.
 fn decoderInput(dec: *const Decoder, z_norm: mlx.mlx_array, s: S) !mlx.mlx_array {
     const shp = mlx.getShape(z_norm);
@@ -875,6 +897,19 @@ fn unitPixels(decoded: mlx.mlx_array, pshape: []const c_int, s: S) !mlx.mlx_arra
     return cl;
 }
 
+/// [0, 1] pixels -> [-1, 1]. Does not free `unit`.
+fn unitToPm1(unit: mlx.mlx_array, s: S) !mlx.mlx_array {
+    const two = mlx.mlx_array_new_float(2.0);
+    defer _ = mlx.mlx_array_free(two);
+    const scaled2 = try mulA(unit, two, s);
+    defer _ = mlx.mlx_array_free(scaled2);
+    const one2 = mlx.mlx_array_new_float(1.0);
+    defer _ = mlx.mlx_array_free(one2);
+    var out = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_subtract(&out, scaled2, one2, s));
+    return out;
+}
+
 /// One image: normalized latents [1,C,1,H,W] -> RGB [1,3,H*16,W*16] in [0, 1]. The 2D decoder has no temporal
 /// clip to walk; the canvas is still decoded in the reference's blended 256-pixel tiles.
 pub fn decodeImage(dec: *const Decoder, z_norm: mlx.mlx_array, alloc: std.mem.Allocator, s: S) !mlx.mlx_array {
@@ -895,6 +930,10 @@ pub fn decode(dec: *const Decoder, z_norm: mlx.mlx_array, alloc: std.mem.Allocat
     const latent_t: u32 = @intCast(mlx.getShape(z_norm)[2]);
     var z = try decoderInput(dec, z_norm, s);
     defer _ = mlx.mlx_array_free(z);
+
+    // A still never takes the clip pad (that repeats the token out to 7 and
+    // bands). The group decode keeps frame 3 of a clean 5-token repeat.
+    if (latent_t == 1) return decodeStill(dec, z, alloc, s);
 
     const plan = planTemporal(latent_t);
     // Pad by repeating the LAST latent token.
@@ -975,18 +1014,11 @@ pub fn decode(dec: *const Decoder, z_norm: mlx.mlx_array, alloc: std.mem.Allocat
         dec_all = trimmed;
     }
 
-    // Pixel denormalization: ImageNet stats, clamp to [0,1], then to [-1,1].
+    // dec_all stays owned until both conversions are done: the errdefer above still holds it.
     const cl = try unitPixels(dec_all, &[_]c_int{ 1, 3, 1, 1, 1 }, s);
-    _ = mlx.mlx_array_free(dec_all);
     defer _ = mlx.mlx_array_free(cl);
-    const two = mlx.mlx_array_new_float(2.0);
-    defer _ = mlx.mlx_array_free(two);
-    const scaled2 = try mulA(cl, two, s);
-    defer _ = mlx.mlx_array_free(scaled2);
-    const one2 = mlx.mlx_array_new_float(1.0);
-    defer _ = mlx.mlx_array_free(one2);
-    var out = mlx.mlx_array_new();
-    try mlx.check(mlx.mlx_subtract(&out, scaled2, one2, s));
+    const out = try unitToPm1(cl, s);
+    _ = mlx.mlx_array_free(dec_all);
     return out;
 }
 
@@ -999,6 +1031,8 @@ test "minimax h3 vae: temporal constants follow from the clip length" {
     // them together or the chunk walk desynchronizes from the blend.
     try testing.expectEqual(@as(u32, 3), FRAME_PRE_PADDING);
     try testing.expectEqual(@as(u32, 5), TOKENS_CHUNK_SIZE);
+    try testing.expectEqual(@as(u32, 5), STILL_GROUP);
+    try testing.expectEqual(@as(u32, 3), STILL_KEEP);
     try testing.expectEqual(@as(u32, 2), TOKEN_OVERLAP);
     try testing.expectEqual(@as(u32, 5), FRAME_OVERLAP);
 }
@@ -1555,6 +1589,10 @@ pub const Encoder = struct {
                 _ = mlx.mlx_array_free(h);
                 h = nh;
             }
+            // Evaluate at each level boundary so one tile's graph stays shallow: the widest moment is a single
+            // conv's patch matrix (billed as `stream_budget.VAE_CONV_TAPS`), not six levels of it stacked. The
+            // values are identical either way.
+            try mlx.check(mlx.mlx_array_eval(h));
         }
         // `h` owns the live value throughout; the errdefer above frees it
         // exactly once on any error path.

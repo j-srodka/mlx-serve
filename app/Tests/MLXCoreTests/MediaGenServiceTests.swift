@@ -84,9 +84,11 @@ final class MediaGenServiceTests: XCTestCase {
         // decoded resets on every launch (the `bestQuality` class).
         var s = VideoGenSettings()
         s.livePreview = true
+        s.guideVideoPath = "/clips/take.mp4"
         let data = try! JSONEncoder().encode(s)
         let back = try! JSONDecoder().decode(VideoGenSettings.self, from: data)
         XCTAssertTrue(back.livePreview)
+        XCTAssertEqual(back.guideVideoPath, "/clips/take.mp4")
     }
 
     func testDiffusionDecoderFieldIsGatedOnThePacksOwnCapability() {
@@ -265,6 +267,17 @@ final class MediaGenServiceTests: XCTestCase {
         body = VideoGenService.requestBody(model: "m", prompt: "p", request: req, firstFrameB64: nil)
         XCTAssertEqual(body["turbo"] as? Bool, true)
         XCTAssertEqual(body["chain_windows"] as? Int, 2)
+        XCTAssertNil(body["latent_prefix_frames"], "latent pin off by default")
+
+        req.latentPrefixChain = true
+        body = VideoGenService.requestBody(model: "m", prompt: "p", request: req, firstFrameB64: nil)
+        XCTAssertEqual(body["latent_prefix_frames"] as? Int, 22)
+
+        req.chainWindows = 1
+        req.latentPrefixChain = true
+        body = VideoGenService.requestBody(model: "m", prompt: "p", request: req, firstFrameB64: nil)
+        XCTAssertNil(body["chain_windows"])
+        XCTAssertNil(body["latent_prefix_frames"], "single window never sends the pin")
 
         // A preset switch leaves the state populated; the REF2VA pack must
         // never see either field (the server 400s chaining there by name).
@@ -272,9 +285,11 @@ final class MediaGenServiceTests: XCTestCase {
                                   numFrames: 124, fps: 24, mode: .oneStage, steps: 30, cfgScale: 1.0)
         ref.turbo = true
         ref.chainWindows = 3
+        ref.latentPrefixChain = true
         body = VideoGenService.requestBody(model: "m", prompt: "p", request: ref, firstFrameB64: nil)
         XCTAssertNil(body["turbo"])
         XCTAssertNil(body["chain_windows"])
+        XCTAssertNil(body["latent_prefix_frames"])
     }
 
     func testTurboBillsTheLoraBesideTheDiT() {
@@ -1044,6 +1059,32 @@ final class MediaGenServiceTests: XCTestCase {
         XCTAssertEqual(ServerManager.resolveModelDir(repo: repo, roots: [partialRoot, fullRoot]), full)
     }
 
+    /// LTX's connector ships before either transformer. A first root that has
+    /// the connector and two `.partial` DiTs must not win over a later root
+    /// whose transformer files are real.
+    func testResolveModelDirSkipsAnLtxPackWithNoTransformer() throws {
+        let fm = FileManager.default
+        let base = NSTemporaryDirectory() + "resolvedir-ltx-\(UUID().uuidString)"
+        defer { try? fm.removeItem(atPath: base) }
+        let repo = "ddalcu/LTX-2.5-MLX-Serve-8bit"
+        let cfg = Data("{\"model_type\":\"AudioVideo\"}".utf8)
+
+        let partialRoot = base + "/dl", fullRoot = base + "/omlx"
+        let partial = (partialRoot as NSString).appendingPathComponent(repo)
+        let full = (fullRoot as NSString).appendingPathComponent(repo)
+        try fm.createDirectory(atPath: partial, withIntermediateDirectories: true)
+        try fm.createDirectory(atPath: full, withIntermediateDirectories: true)
+        for dir in [partial, full] {
+            fm.createFile(atPath: dir + "/config.json", contents: cfg)
+            fm.createFile(atPath: dir + "/connector.safetensors", contents: Data([0, 1]))
+        }
+        fm.createFile(atPath: partial + "/transformer-dev.safetensors.partial", contents: Data([0]))
+        fm.createFile(atPath: full + "/transformer-distilled.safetensors", contents: Data([0, 1]))
+
+        XCTAssertNil(ServerManager.resolveModelDir(repo: repo, roots: [partialRoot]))
+        XCTAssertEqual(ServerManager.resolveModelDir(repo: repo, roots: [partialRoot, fullRoot]), full)
+    }
+
     // MARK: - Residency default
 
     func testKeepResidentDefaultsOff() {
@@ -1762,4 +1803,5 @@ extension MediaGenServiceTests {
         XCTAssertEqual(lbody["lora_paths"] as? [String], ["/tmp/some.safetensors"])
         XCTAssertEqual(lbody["lora_scales"] as? [Double], [1.0])
     }
+
 }

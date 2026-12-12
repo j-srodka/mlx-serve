@@ -129,7 +129,7 @@ pub fn generate(a: std.mem.Allocator, io: std.Io, paths: Paths, g: *const config
     log.info("[minimax-h3-image] prompt encoded: {d} rows, encoder released ({d} ms)\n", .{ text_len, clock.lap() });
 
     // ── 4. the DiT: six PDD steps, one head each ──
-    var layout = try h3.PackedLayout.initFull(a, text_len, 1, lat_h, lat_w, 0, &.{}, 1, blocks);
+    var layout = try h3.PackedLayout.initFull(a, text_len, 1, lat_h, lat_w, 0, &.{}, 1, blocks, 0, 0, 0, 0);
     defer layout.deinit();
     layout.text_tags = enc.tags;
     const sigmas = try pdd.sigmas(a, 1.0);
@@ -146,7 +146,7 @@ pub fn generate(a: std.mem.Allocator, io: std.Io, paths: Paths, g: *const config
         defer model.deinit();
         if (model.hasAudio()) return error.NotAnImageDit;
         try h3.checkPddHeads(@intCast(mlx.getShape(model.video_out_w)[0]), 0, model.cfg, &pdd);
-        const ts = try h3.collectScheduleTs(a, &layout, sigmas[0 .. steps + 1], 1.0, 1.0, clock_cfg, false);
+        const ts = try h3.collectScheduleTs(a, &layout, sigmas[0 .. steps + 1], 1.0, 1.0, clock_cfg, false, false);
         defer a.free(ts);
         try model.precomputeAdaln(ts, s);
         try model.evalWeights();
@@ -158,7 +158,7 @@ pub fn generate(a: std.mem.Allocator, io: std.Io, paths: Paths, g: *const config
         log.info("[minimax-h3-image] dit loaded, {d} rows ({d} ms)\n", .{ layout.seq_len, clock.lap() });
 
         for (0..steps) |i| {
-            var plan = try h3.buildTimestepPlanGlobal(a, &layout, sigmas[i], 1.0, 1.0, clock_cfg, model.adaln_tables.?.ts);
+            var plan = try h3.buildTimestepPlanGlobal(a, &layout, sigmas[i], 1.0, 1.0, clock_cfg, model.adaln_tables.?.ts, null);
             defer plan.deinit();
             var heads = try model.pddHeads(&pdd, @intCast(i), 1.0, 1.0, s);
             defer heads.deinit();

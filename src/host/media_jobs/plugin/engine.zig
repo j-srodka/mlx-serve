@@ -12,6 +12,8 @@ const low_mem = @import("../low_mem.zig");
 const status = @import("../../status.zig");
 const gen = @import("../gen.zig");
 const FsPackDir = @import("../../registry/pack_dir.zig").FsPackDir;
+const mlx_engine = @import("../../engines/mlx.zig");
+const scheduler = @import("../../../engines/mlx/scheduler.zig");
 
 pub const MediaTable = abi.MediaTable;
 
@@ -26,6 +28,9 @@ pub fn machine() abi.Machine {
         .low_mem = low_mem.default(),
         .ram_total = status.getTotalMemBytes(),
         .ram_available = status.getAvailableMemBytes(),
+        // Read from the scheduler itself: `mlx_engine.settings()` reaches the engine api, which the
+        // media test root stubs.
+        .skip_mem_preflight = scheduler.skip_mem_preflight,
     };
 }
 
@@ -174,4 +179,15 @@ test "media engine: a plugin's load is handed the published Host table" {
     const e = try Engine.load(std.testing.io, std.testing.allocator, dir, &Fake.table, mlx.gpuStream());
     defer e.deinit();
     try std.testing.expectEqual(@as(?*const host_abi.Host, b.host()), Fake.seen);
+}
+
+test "media plugin machine carries skip_mem_preflight from engine settings" {
+    const testing = std.testing;
+    const scheduler_mod = @import("../../../engines/mlx/scheduler.zig");
+    const prev = scheduler_mod.skip_mem_preflight;
+    defer scheduler_mod.skip_mem_preflight = prev;
+    scheduler_mod.skip_mem_preflight = true;
+    try testing.expect(machine().skip_mem_preflight);
+    scheduler_mod.skip_mem_preflight = false;
+    try testing.expect(!machine().skip_mem_preflight);
 }

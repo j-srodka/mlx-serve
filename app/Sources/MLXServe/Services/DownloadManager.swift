@@ -389,7 +389,16 @@ class DownloadManager: ObservableObject {
             .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
         guard let mt = cfg?["model_type"] as? String ?? markerModelType(inDir: dir),
               let marker = requiredMediaMarker(modelType: mt) else { return true }
-        return fm.fileExists(atPath: (dir as NSString).appendingPathComponent(marker))
+        let base = dir as NSString
+        guard fm.fileExists(atPath: base.appendingPathComponent(marker)) else { return false }
+        // Connector lands before either DiT. A mid-download with only the
+        // connector still resolves, and first-wins then hides a finished copy.
+        if mt == "AudioVideo" {
+            let dev = fm.fileExists(atPath: base.appendingPathComponent("transformer-dev.safetensors"))
+            let distilled = fm.fileExists(atPath: base.appendingPathComponent("transformer-distilled.safetensors"))
+            return dev || distilled
+        }
+        return true
     }
 
     /// The model_type a marker file decides, or nil (a pack whose config.json names a trunk it is not served as).

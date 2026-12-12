@@ -173,7 +173,7 @@ pub fn calibrate(model: *const h3.Model, io: std.Io, s: S) !u64 {
         try mlx.check(mlx.mlx_random_normal(&h, &[_]c_int{ rows, hidden }, 2, model.dtype, 0, 1, key, s));
         try mlx.check(mlx.mlx_array_eval(h));
         var sw = io_util.Stopwatch.init(io);
-        try model.runBlocks(&h, t_emb, .{ .ctx = null }, &runs, rope, null, null, true, s);
+        try @constCast(model).runBlocks(&h, t_emb, .{ .ctx = null }, &runs, rope, null, null, true, s);
         try mlx.check(mlx.mlx_array_eval(h));
         const us = sw.read() / 1000;
         if (i > 0) best = @min(best, us); // the first run compiles kernels

@@ -21,7 +21,7 @@ pub fn add(b: *std.Build) void {
     // `zig build unit-closure`: no plugin's import closure leaves src/sdk, src/mlx, src/abi, src/kernels, env.zig and
     // the plugin folders (scripts/unit_closure.py), so a plugin edit rebuilds its -Dunits group alone. The plugins
     // named here still reach the engine; each leaves the list once it no longer does.
-    const closure = b.addSystemCommand(&.{ "python3", "scripts/unit_closure.py", "--except", "clef,qwen4_exp" });
+    const closure = b.addSystemCommand(&.{ "python3", "scripts/unit_closure.py", "--except", "clef,qwen4_exp,minimax_h3" });
     closure.setCwd(b.path("."));
     closure.has_side_effects = true;
     closure.expectExitCode(0);

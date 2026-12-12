@@ -831,6 +831,9 @@ final class VideoGenService: ObservableObject {
         if request.model.supportsTurbo, request.turbo { body["turbo"] = true }
         if request.model.supportsChainedWindows, request.chainWindows > 1 {
             body["chain_windows"] = request.chainWindows
+            if request.latentPrefixChain {
+                body["latent_prefix_frames"] = VideoModelPreset.chainLatentPrefixOverlapFrames
+            }
         }
         if request.model.supportsAudioInput, hasAudio, let audioB64 { body["audio"] = audioB64 }
         // Stacked style LoRAs (adapters sum, so several can attach at once —
@@ -941,6 +944,9 @@ final class VideoGenService: ObservableObject {
         }
         if request.model.supportsChainedWindows {
             lines.append("chain_windows: \(max(request.chainWindows, 1))")
+            if request.chainWindows > 1, request.latentPrefixChain {
+                lines.append("latent_prefix_frames: \(VideoModelPreset.chainLatentPrefixOverlapFrames)")
+            }
         }
 
         func basename(_ path: String) -> String {

@@ -59,6 +59,7 @@ struct VideoGenView: View {
     /// Storyboard mode: `prompt` is the story, and `shots` are what generates.
     @State private var storyboardMode: Bool = false
     @State private var shots: [StoryboardSegment] = []
+    @State private var latentPrefixChain: Bool = false
     /// Network machines the user switched off for this pane's storyboards.
     @State private var clusterOff: Set<String> = []
     /// "Draw last frames" in flight, and what it last had to say.
@@ -157,6 +158,7 @@ struct VideoGenView: View {
         // Windows multiply the DELIVERED frames (`w*n - (w-1)` in one
         // response), so raising them shortens the ladder under a set length.
         .onChange(of: chainWindows) { _, _ in guard !hydrating else { return }; clampFramesToRAM() }
+        .onChange(of: latentPrefixChain) { _, _ in guard !hydrating else { return }; clampFramesToRAM() }
         // The two size fields are separate because they do more than persist.
         .onChange(of: customWidthText) { _, _ in guard !hydrating else { return }; clampFramesToRAM(); persist() }
         .onChange(of: customHeightText) { _, _ in guard !hydrating else { return }; clampFramesToRAM(); persist() }
@@ -817,10 +819,16 @@ struct VideoGenView: View {
     private var customSizeValid: Bool { customResolutionVerdict.isValid }
 
     /// The length x windows x canvas combination the request would carry.
+    private var effectiveLatentPrefixOverlap: Int {
+        guard model.supportsChainedWindows, chainWindows > 1, latentPrefixChain else { return 0 }
+        return VideoModelPreset.chainLatentPrefixOverlapFrames
+    }
+
     private var payloadFits: Bool {
         model.framePayloadFits(width: effectiveSize.width, height: effectiveSize.height,
                                numFrames: numFrames,
-                               chainWindows: model.supportsChainedWindows ? chainWindows : 1)
+                               chainWindows: model.supportsChainedWindows ? chainWindows : 1,
+                               latentPrefixFrames: effectiveLatentPrefixOverlap)
     }
 
     /// The canvas the request carries. The FIELDS are the source of truth; an
@@ -1276,7 +1284,9 @@ struct VideoGenView: View {
     /// pick longer than RAM suggests — we just hint at it in the warning
     /// below the dropdown rather than removing the option.
     private var availableFrameOptions: [Int] {
-        model.frameOptions(width: effectiveSize.width, height: effectiveSize.height, chainWindows: chainWindows)
+        model.frameOptions(width: effectiveSize.width, height: effectiveSize.height,
+                           chainWindows: chainWindows,
+                           latentPrefixFrames: effectiveLatentPrefixOverlap)
     }
 
     /// Soft hint when the chosen length looks too aggressive for the Mac's
@@ -2120,13 +2130,20 @@ struct VideoGenView: View {
             if model.supportsChainedWindows && !storyboardOn {
                 intSliderRow("Chained windows", value: $chainWindows, range: 1...6,
                              help: "Join several generations end to end, each starting from the last frame of the one before.")
+                if chainWindows > 1 {
+                    Toggle("Latent tail continuation (22 frames)", isOn: $latentPrefixChain)
+                        .help("Hold the previous window's video and audio latent tail inside the next sample instead of re-encoding the last pixel frame. Experimental FL2VA seam mode.")
+                }
                 // Through `deliveredFrames`: windows SHARE their seam frames,
-                // so the joined clip is one frame short per extra window.
+                // so the joined clip is one frame short per extra window (or
+                // 22 per seam when latent-tail chaining is on).
                 Text(chainWindows > 1
                      ? L10n.format(
-                        "%lld windows joined end to end — %lld frames, and roughly %lldx the time of a single window.",
+                        "%lld windows joined end to end — %lld frames delivered, and roughly %lldx the time of a single window.",
                         Int64(chainWindows),
-                        Int64(VideoModelPreset.deliveredFrames(perWindow: numFrames, chainWindows: chainWindows)),
+                        Int64(VideoModelPreset.deliveredFrames(
+                            perWindow: numFrames, chainWindows: chainWindows,
+                            latentPrefixFrames: effectiveLatentPrefixOverlap)),
                         Int64(chainWindows))
                      : L10n.text("Joins several generations end to end for a longer clip. Each window costs another full generation."))
                     .font(.app(.caption2)).foregroundStyle(.secondary)
@@ -2417,7 +2434,7 @@ struct VideoGenView: View {
                 (shots.isEmpty ? Text("Add a shot, or let Enhance write them from your story.") : Text("Every shot needs a prompt."))
                     .font(.app(.caption2)).foregroundStyle(.secondary)
             } else if !storyboardOn, !payloadFits {
-                Text("\(VideoModelPreset.deliveredFrames(perWindow: numFrames, chainWindows: chainWindows)) frames at \(effectiveSize.width) × \(effectiveSize.height) is more than one response can carry. Shorten the clip, drop a window, or use a smaller canvas.")
+                Text("\(VideoModelPreset.deliveredFrames(perWindow: numFrames, chainWindows: chainWindows, latentPrefixFrames: effectiveLatentPrefixOverlap)) frames at \(effectiveSize.width) × \(effectiveSize.height) is more than one response can carry. Shorten the clip, drop a window, or use a smaller canvas.")
                     .font(.app(.caption2)).foregroundStyle(.orange)
             }
             renderPlan
@@ -2544,6 +2561,7 @@ struct VideoGenView: View {
         stage2Steps = min(6, max(0, s.stage2Steps))
         cfgAudioScale = min(12, max(1, s.cfgAudioScale))
         chainWindows = model.supportsChainedWindows ? min(6, max(1, s.chainWindows)) : 1
+        latentPrefixChain = model.supportsChainedWindows && s.latentPrefixChain
         seed = s.seed
         keepResident = s.keepResident
         livePreview = s.livePreview
@@ -2623,6 +2641,7 @@ struct VideoGenView: View {
         s.stage2Steps = stage2Steps
         s.cfgAudioScale = cfgAudioScale
         s.chainWindows = chainWindows
+        s.latentPrefixChain = latentPrefixChain
         s.seed = seed
         s.keepResident = keepResident
         s.livePreview = livePreview
@@ -2694,7 +2713,7 @@ struct VideoGenView: View {
         stgScale = s.stgScale
         // A tier does not describe chaining, but a preset switch can land on a
         // partition without it — collapse rather than carry a dead value.
-        if !model.supportsChainedWindows { chainWindows = 1 }
+        if !model.supportsChainedWindows { chainWindows = 1; latentPrefixChain = false }
         numFrames = s.numFrames
         clampFramesToRAM()
         // Keep firstFrameImageURL across preset changes so users can swap
@@ -2755,6 +2774,7 @@ struct VideoGenView: View {
             // Gated here too: the stepper's value survives a preset switch,
             // and only the fl2va partition has a keyframe row to chain.
             chainWindows: model.supportsChainedWindows ? chainWindows : 1,
+            latentPrefixChain: model.supportsChainedWindows && chainWindows > 1 && latentPrefixChain,
             stage2Steps: stage2Steps,
             cfgAudioScale: cfgAudioScale,
             // Belt-and-braces with the requestBody gate, same as `audioPath`

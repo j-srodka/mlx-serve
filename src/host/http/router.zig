@@ -146,6 +146,7 @@ const ROUTE_PATHS = [_][]const u8{
     "/v1/responses/compact",
     "/v1/unload-model",
     "/v1/video/generations",
+    "/v1/video/refmods",
 };
 
 /// Is `path` an endpoint this server serves at all (any method)?
@@ -157,10 +158,10 @@ fn routeExists(path: []const u8) bool {
 }
 
 /// `/health`: `ok` only once the model serves at full speed, so a client that waits for it measures no start-up.
-pub fn healthReply(gpu_lost: bool, startup_pending: u32) struct { status: []const u8, body: []const u8 } {
+pub fn healthReply(gpu_lost: bool, startup_pending: u32, upscale_weights_present: bool) struct { status: []const u8, body: []const u8 } {
     if (gpu_lost) return .{ .status = "503 Service Unavailable", .body = "{\"status\":\"gpu context lost\"}" };
     if (startup_pending > 0) return .{ .status = "503 Service Unavailable", .body = "{\"status\":\"warming\"}" };
-    return .{ .status = "200 OK", .body = "{\"status\":\"ok\"}" };
+    return .{ .status = "200 OK", .body = healthBody(upscale_weights_present) };
 }
 
 /// `path == p` for a dispatched literal `p`; a `p` missing from ROUTE_PATHS does not compile.
@@ -248,6 +249,17 @@ fn refusedBeforeBody(stream: *Conn, head: *const RequestHead) !bool {
         head.content_length <= LOGIN_FORM_MAX_BYTES) return false;
     try sendKeyRefusal(stream, method, path, raw_headers, raw_path);
     return true;
+}
+
+/// `/health`'s payload. A compile-time literal so a probe allocates nothing, and a
+/// capability list only: `/health` answers above model resolution, so every flag
+/// but `latent_upscale` claims what the BINARY serves, not what the loaded pack
+/// can (a pack that cannot serve a flag refuses that request by name).
+pub fn healthBody(upscale_weights_present: bool) []const u8 {
+    return if (upscale_weights_present)
+        "{\"status\":\"ok\",\"latent_suffix\":true,\"ref_latent_out\":true,\"ref_pins\":true,\"latent_refine\":true,\"refine_pins\":true,\"refine_refs\":true,\"latent_upscale_only\":true,\"latent_upscale\":true,\"encode_only\":true,\"edit_mask\":true,\"audio_only\":true,\"late_pin\":true,\"pin_output_flag\":true,\"pin_noise\":true,\"dit_streaming\":true,\"dit_streaming_refs\":true,\"token_reduction\":true}"
+    else
+        "{\"status\":\"ok\",\"latent_suffix\":true,\"ref_latent_out\":true,\"ref_pins\":true,\"latent_refine\":true,\"refine_pins\":true,\"refine_refs\":true,\"latent_upscale_only\":true,\"latent_upscale\":false,\"encode_only\":true,\"edit_mask\":true,\"audio_only\":true,\"late_pin\":true,\"pin_output_flag\":true,\"pin_noise\":true,\"dit_streaming\":true,\"dit_streaming_refs\":true,\"token_reduction\":true}";
 }
 
 pub fn handleConnection(
@@ -362,7 +374,8 @@ pub fn handleConnection(
         return;
     }
     if (std.mem.eql(u8, method, "GET") and isRoute(path, "/health")) {
-        const reply = healthReply(mlx.gpuContextLost(), startup_work.pending());
+        const up = @import("../../plugins/minimax_h3/upscaler.zig");
+        const reply = healthReply(mlx.gpuContextLost(), startup_work.pending(), up.weightsPresent(null));
         log.debug("GET  /health -> {s}\n", .{reply.status});
         try sendResponse(stream, reply.status, "application/json", reply.body);
         return;
@@ -809,6 +822,10 @@ pub fn handleConnection(
         const header_end = std.mem.indexOf(u8, request, "\r\n\r\n") orelse return;
         const body = request[header_end + 4 .. total_read];
         try handleGen(allocator, stream, body, lm, .sound);
+    } else if (std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/video/refmods")) {
+        const header_end = std.mem.indexOf(u8, request, "\r\n\r\n") orelse return;
+        const body = request[header_end + 4 .. total_read];
+        try handleGen(allocator, stream, body, lm, .h3_refmods);
     } else if (std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/video/generations")) {
         const header_end = std.mem.indexOf(u8, request, "\r\n\r\n") orelse return;
         const body = request[header_end + 4 .. total_read];
@@ -968,11 +985,11 @@ fn noteModelFallback(method: []const u8, path: []const u8, requested: []const u8
 // ── tests ──
 
 test "/health answers warming while start-up work is owed, ok once none is left" {
-    try std.testing.expectEqualStrings("{\"status\":\"warming\"}", healthReply(false, 1).body);
-    try std.testing.expectEqualStrings("503 Service Unavailable", healthReply(false, 1).status);
-    try std.testing.expectEqualStrings("{\"status\":\"ok\"}", healthReply(false, 0).body);
-    try std.testing.expectEqualStrings("200 OK", healthReply(false, 0).status);
-    try std.testing.expectEqualStrings("{\"status\":\"gpu context lost\"}", healthReply(true, 0).body);
+    try std.testing.expectEqualStrings("{\"status\":\"warming\"}", healthReply(false, 1, false).body);
+    try std.testing.expectEqualStrings("503 Service Unavailable", healthReply(false, 1, false).status);
+    try std.testing.expect(std.mem.startsWith(u8, healthReply(false, 0, false).body, "{\"status\":\"ok\","));
+    try std.testing.expectEqualStrings("200 OK", healthReply(false, 0, false).status);
+    try std.testing.expectEqualStrings("{\"status\":\"gpu context lost\"}", healthReply(true, 0, false).body);
 }
 
 test "routeExists answers endpoint existence without consulting the model" {
@@ -995,6 +1012,22 @@ test "routeExists answers endpoint existence without consulting the model" {
     try std.testing.expect(!routeExists("/v1/audio/translations")); // real OpenAI route we don't serve
     try std.testing.expect(!routeExists("/nope"));
     try std.testing.expect(!routeExists(""));
+}
+
+test "/health advertises the DiT streaming and token reduction flags" {
+    // Both are H3 body flags this binary serves; a pack that cannot take one refuses it by name.
+    // `dit_streaming_refs` tells a streamed render's client whether references are priced at all.
+    // A client that probes before sending one reads an omitted flag as a server without the feature.
+    for ([_]bool{ true, false }) |upscale_present| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, healthBody(upscale_present), .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try std.testing.expectEqual(true, obj.get("dit_streaming").?.bool);
+        try std.testing.expectEqual(true, obj.get("token_reduction").?.bool);
+        // A streamed render takes reference images, video and audio (priced from their own payloads);
+        // a server without this flag refuses them by name.
+        try std.testing.expectEqual(true, obj.get("dit_streaming_refs").?.bool);
+    }
 }
 
 test "the index page documents every endpoint the server serves (drift guard)" {
@@ -1090,6 +1123,7 @@ test "request body cap is per route: media bodies are base64 frame payloads" {
         "/v1/images/generations",
         "/v1/images/edits",
         "/v1/video/generations",
+        "/v1/video/refmods",
         "/v1/audio/speech",
         "/v1/audio/music-generations",
         "/v1/3d/generations",

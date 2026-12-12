@@ -137,6 +137,17 @@ final class VideoSettingsSidecarTests: XCTestCase {
         XCTAssertTrue(text.contains("fast_recipe: false"))
     }
 
+    func testLatentPrefixChainRecordedWhenChained() {
+        var req = VideoGenRequest(model: .minimaxH3, prompt: "p", width: 960, height: 544,
+                                  numFrames: 56, fps: 24, mode: .oneStage,
+                                  steps: 10, cfgScale: 1.0)
+        req.chainWindows = 2
+        req.latentPrefixChain = true
+        let text = VideoGenService.settingsText(req, modelId: "h3")
+        XCTAssertTrue(text.contains("chain_windows: 2"))
+        XCTAssertTrue(text.contains("latent_prefix_frames: 22"))
+    }
+
     func testSidecarPathAndAtomicWrite() throws {
         XCTAssertEqual(VideoGenService.sidecarPath(forVideo: "/a/my.clip.v2.mp4"),
                        "/a/my.clip.v2.txt")

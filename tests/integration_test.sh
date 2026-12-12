@@ -127,7 +127,17 @@ echo ""
 # ── Test: Health ──
 echo -e "${YELLOW}Test: Health endpoint${NC}"
 RESP=$(curl -s "$BASE/health")
-assert_eq "GET /health returns ok" '{"status":"ok"}' "$RESP"
+assert_contains "GET /health returns ok" '"status":"ok"' "$RESP"
+assert_contains "GET /health advertises latent_suffix" '"latent_suffix":true' "$RESP"
+assert_contains "GET /health advertises ref_latent_out" '"ref_latent_out":true' "$RESP"
+assert_contains "GET /health advertises ref_pins" '"ref_pins":true' "$RESP"
+assert_contains "GET /health advertises latent_refine" '"latent_refine":true' "$RESP"
+assert_contains "GET /health advertises latent_upscale" '"latent_upscale":' "$RESP"
+assert_contains "GET /health advertises refine_pins" '"refine_pins":true' "$RESP"
+assert_contains "GET /health advertises refine_refs" '"refine_refs":true' "$RESP"
+assert_contains "GET /health advertises latent_upscale_only" '"latent_upscale_only":true' "$RESP"
+assert_contains "GET /health advertises dit_streaming" '"dit_streaming":true' "$RESP"
+assert_contains "GET /health advertises token_reduction" '"token_reduction":true' "$RESP"
 echo ""
 
 # ── Test: Models ──

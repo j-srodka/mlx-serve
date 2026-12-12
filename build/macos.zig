@@ -164,6 +164,7 @@ const Shared = struct {
         // MIL program builder. See lib/ane/ + src/sdk/ane/offload.zig; provenance in NOTICE.
         if (deps.ane) libs.addAneSources(b, mod) else mod.addCSourceFile(.{ .file = b.path("src/ane_stub.c"), .flags = &.{"-O2"} });
         libs.addRdmaShimSources(b, mod);
+        libs.addH3TaeSources(b, mod);
 
         // llama.cpp libllama for generic GGUF models (Metal backend, macOS only).
         // Staged by `scripts/fetch-llama.sh` into lib/llama/ (a single self-contained
@@ -186,7 +187,7 @@ const Shared = struct {
         if (host.webp_prefix) |dir| mod.addRPath(.{ .cwd_relative = b.fmt("{s}/lib", .{dir}) });
 
         if (host.frameworks) |fw_path| mod.addFrameworkPath(.{ .cwd_relative = fw_path });
-        for ([_][]const u8{ "IOKit", "CoreFoundation", "Foundation", "Metal", "IOSurface" }) |f| mod.linkFramework(f, .{});
+        for ([_][]const u8{ "IOKit", "CoreFoundation", "Foundation", "Metal", "IOSurface", "CoreML" }) |f| mod.linkFramework(f, .{});
         return mod;
     }
 };

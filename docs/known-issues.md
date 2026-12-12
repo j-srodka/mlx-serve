@@ -130,5 +130,5 @@ classes the composed chain treats differently):
   and the host unit is still the largest compile (~10 GB peak). `-Dunits` stays opt-in.
 - A multi-cable `--dist-device` (`rdma_en3+rdma_en4`) is checked on each Mac alone: a different cable count or order
   on the other Mac passes startup and hangs the first message of 512 KB or more.
-- `clef` and `qwen4_exp` still import engine internals (`zig build unit-closure` lists them as exceptions): an edit
-  there rebuilds the host.
+- `clef`, `qwen4_exp`, and `minimax_h3` (refmods) still reach engine files outside the SDK import bar (`zig build
+  unit-closure` excepts them): an edit there rebuilds more than the plugin folder alone.

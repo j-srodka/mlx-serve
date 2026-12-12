@@ -162,6 +162,18 @@ they first speak (up to eight), a segment closing where the speaker changes. It
 needs the diarizer, a model with the `diarization` capability (the app downloads
 `mlx-community/Nemotron-3-Diarization-8bit` with the ASR); without it, a 400.
 
+## Video: `POST /v1/video/refmods`
+
+MiniMax-H3 reference-modulation extractions (FL2VA latent tooling):
+
+| field | notes |
+|---|---|
+| `ref_mod_paths` | on-disk paths to refmod packs; server-host only (like `lora_paths`) |
+
+The route answers 400 by name on anything an H3 engine without the refmod
+surface can serve; LTX-targeted requests are wrong-modality 400s. LAN callers
+can address it (model-gated, like `POST /v1/video/generations`).
+
 ## Video: `POST /v1/video/generations`
 
 | field | notes |
@@ -170,6 +182,7 @@ needs the diarizer, a model with the `diarization` capability (the app downloads
 | `width`, `height` | set them: LTX defaults to a 384x256 preview; multiples of 32 |
 | `num_frames` | LTX default 9 (a preview); MiniMax-H3 default 56 |
 | `seed`, `steps` | |
+| `preview`, `preview_frames`, `preview_max_side` | MiniMax-H3 only: SSE JPEG of predicted x0 per step (`preview_frames:1`). On macOS, install `scripts/fetch_minimax_h3_tae.sh` (or put `minimax_h3_tae/` next to the pack) for sharp ANE previews; else linear 44×44 Latent2RGB. `MINIMAX_H3_TAE=0` forces linear. |
 | `first_frame_image`, `last_frame_image` | LTX: base64 PNG/JPEG keyframes (image-to-video) |
 | `audio` | LTX: base64 WAV to drive the video (audio-to-video) |
 
@@ -190,6 +203,128 @@ ffmpeg -f rawvideo -pix_fmt rgb24 -s 768x512 -r 24 -i frames.rgb \
 
 The `audio_*` fields appear only when the model made sound. Video renders take
 minutes and hold a lot of memory: one at a time, unload the model after.
+
+### MiniMax H3 FL2VA: chained windows
+
+Only the **FL2VA** pack (not REF2VA). Live refs, `ref_mod_paths`, and
+`chain_windows`>1 cannot be mixed — named 400. On a **hybrid**
+FL2VA+REF2VA pack, refs may combine with per-window prefix/suffix pins (not
+with multi-window chaining); `GET /health` `"ref_pins":true`. `first_frame_image` and `last_frame_image` can: the first
+image anchors window 0, the last image anchors the final window, including
+when `latent_prefix_frames` is set.
+
+| field | notes |
+|---|---|
+| `chain_windows` | Integer ≥ 2. Run `num_frames` per window in one request; windows are joined server-side. Default (omit or 1) is a single window. |
+| `latent_prefix_frames` | Optional. Requires `chain_windows` > 1 and FL2VA for **chained** runs (`0` or omit = pixel chain). On a single window, set with `latent_prefix_path` (hybrid FL2VA+REF2VA). Non-zero overlap = **latent pin** (legal 5, 22, 39, 56 source frames; **22** is the usual). Hybrid may send refs / `ref_mod_paths` with prefix/suffix pins; `chain_windows`>1 with refs is still refused. |
+
+Same prompt, seed, width, height, `num_frames`, and `steps` across windows.
+`"fast": false` and no turbo when comparing pixel chain vs latent pin.
+
+### MiniMax H3: encode-only (source → latents)
+
+`"encode_only": true` on `POST /v1/video/generations` runs the video (and optional audio) VAE
+encoders only — no DiT, no prompt, no turbo. Required: `video_frames` (base64 JPEG array),
+`latent_out` (absolute `.safetensors`), `width`/`height` (÷32). Frame count snaps **down** to the
+17k+5 ladder; the JSON echoes `num_frames`, `latent_t`, and `path`. Optional `audio` (base64 WAV);
+omit it for a silent sidecar. `steps`, pins, refs, keyframes, and `chain_windows`>1 are refused by
+name. `GET /health` `"encode_only":true`.
+
+### MiniMax H3 FL2VA: latent sidecar files + keyframes
+
+`latent_out` (absolute path to a `.safetensors` to receive the finished run's
+video/audio latents) combines freely with keyframe anchors and with refs /
+`ref_mod_paths` on a **hybrid** pack — it is written after generation returns
+(target latents only). Prefix/suffix pins with refs need hybrid + `"ref_pins":true`
+on `/health`; `chain_windows`>1 with refs stays a named 400. `GET /health`
+`"ref_latent_out":true` is binary capability, not the loaded pack (pure REF2VA
+still refuses `latent_out`). A keyframe anchor can also
+ride a chain with `latent_prefix_frames` set. Two per-side refusals:
+`first_frame_image` + `latent_prefix_path` (the pin owns the window's opening),
+`last_frame_image` + `latent_suffix_path` (mirrored). The mirror combos are
+legal: `last_frame_image` + prefix pin (the proven engine combo),
+`first_frame_image` + suffix pin.
+`latent_prefix_path`/`latent_suffix_path` each require their overlap count
+(`latent_prefix_frames`/`latent_suffix_frames`, legal 5/22/39/56) and may seed
+a chain: prefix file → window 0 opens on its tail; suffix file → the final
+window finishes at its head.
+Optional pin schedule: `latent_prefix_from_step` / `latent_suffix_from_step` (default 0 = lock from step 0),
+`latent_prefix_output` / `latent_suffix_output` (default true; `false` cuts pin rows from decode and `latent_out`),
+`latent_pin_noise` in [0,1] (default 0; fades to 0 at the pin's inner edge).
+
+### MiniMax H3: Re-voice (`audio_only`)
+
+Keep the picture from a `latent_out` sidecar; replace the soundtrack on a fixed **9-step**
+audio schedule (`steps` in the body snaps to 9). `GET /health` `"audio_only":true`.
+
+| field | notes |
+|---|---|
+| `audio_only` | `true` with `latent_init_path`. Video latent byte-identical to the init; audio re-denoised from σ 1.0. |
+| `audio_hold` | Optional `[[start,end],…]` inclusive audio latent T indices kept from the init (seams / carried tails). |
+| `latent_out` | Unchanged `video_latent` plus new `audio_latent`. |
+
+FL2VA, `chain_windows` 1. `refine_sigmas` / pins refused — use `audio_hold` instead.
+Refs on a hybrid pack stay legal. Hermetic: `minimax_h3 plugin: audio_only Re-voice`.
+
+### MiniMax H3: latent refine and upscale
+
+Comfy `MiniMaxH3AddGuide` is **not** `latent_init_path`: it adds `minimax_keyframes`
+cond rows at `frame_idx` while the sampler uses a separate latent. We only anchor
+`.first`/`.last` keyframes and ref2va `ref_videos` — no interior guide field yet.
+
+Low-res render → `latent_out` sidecar → optional 2D latent upscale → few-step
+refine at full size. `GET /health` `"latent_refine":true`; `"latent_upscale":true`
+when `--h3-upscaler` points at the 2D v1 weights (or set `MLX_SERVE_H3_UPSCALER`).
+Pack folder `{model}/latent_upscaler/*.safetensors` also works on the request.
+
+| field | notes |
+|---|---|
+| `latent_init_path` | Absolute `.safetensors` written by `latent_out`. Required. Canvas = sidecar latent × 16; frame count must match. |
+| `refine_sigmas` | Descending video-clock list ending at 0, e.g. `[0.9035, 0.6316, 0.3158, 0]`. Already shifted (do not pass unit-clock values). Alt: `refine_start_sigma` + `steps`. |
+| `refine_audio` | Default false: keep the init soundtrack. true re-noises audio too. |
+| `latent_mask_path` | Absolute `.safetensors` with tensor `mask` shaped `[T_lat, H/32, W/32]` (row grid, **1 = redraw**). Needs `latent_init_path`. |
+| `mask_hold` | `noisy` (default): held rows follow `(1-σ)·z + σ·ε`. `clean`: held rows stay at the init. |
+| `mask_feather` | Token-wide linear edge blend (default 0 = hard 0/1 mask). |
+| `latent_upscale` | `{ "factor": 2.0, "tier": 1 }`; the target canvas is the request's `width`/`height`. Video latent only. Missing weights → named 400, never interpolate. |
+| `refine` | `false` = upscale only (below). Default true. |
+
+FL2VA, `chain_windows` 1. `latent_out` writes the refined window, so it can be the
+next window's `latent_prefix_path`.
+
+**Windowed refine** (`"refine_pins":true`, `"refine_refs":true` on `/health`): a
+refine window takes `latent_prefix_frames` + `latent_prefix_path` (and suffix pins)
+like a normal render. The init sidecar covers the WHOLE window at the target grid;
+the pinned rows come from the prefix file's tail and override the init there. The
+pin sidecar must be on the same grid (refine the previous window first). On a
+hybrid FL2VA+REF2VA pack, `ref_images` / `ref_mod_paths` ride the window too.
+Memory: billed like a render of that grid plus refs; over budget is the usual
+named "needs ~X GB, Y GB is available" 400.
+
+**Upscale only** (`"latent_upscale_only":true`): `{"refine": false,
+"latent_init_path", "latent_upscale", "latent_out"}` plus `width`/`height` (or a
+`factor`). No DiT, no prompt; any latent T, so a whole run of joined takes
+upscales in one pass with the upscaler's temporal chunks spanning the joins. The
+audio latent is copied through. Response: `{"latent_out", "latent_t", "width",
+"height"}`. Pins, refs, keyframes, schedules and chains are refused by name.
+
+### MiniMax H3: weight streaming and token reduction
+
+Two H3 request options trade speed for memory. `GET /health` `"dit_streaming":true`
+and `"token_reduction":true` advertise **binary support only** — not the selected
+pack, the launch configuration, the rest of the request, or a memory fit.
+
+`dit_streaming` streams the DiT's weights from disk block by block (weight
+streaming, NOT HTTP/SSE streaming). It is refused with `chain_windows` > 1, with
+any of `ref_images` / `ref_videos` / `ref_audios` / `ref_mod_paths`, with w8a8
+int8 DiT weights (`--w8a8`), on VSA (FastH3 Omni) packs, on factored two-time
+packs, on a checkpoint layout it cannot plan (affine-quantized 8-bit blocks only),
+on a text encoder whose head width is not 128, and on a prompt over 4096 tokens.
+
+`token_reduction` is refused at 256x256 (8x8 tokens), on a model with at most 40
+blocks, with the effective fast recipe (`fast` omitted on an ordinary render
+enables it; turbo / PDD / two-time / audio-only count as distilled), and on a VSA
+pack. Neither refusal is a `/health` change: the flag says the binary has the
+option, the request gets a named 400 when the pack or the body cannot use it.
 
 ## 3D: `POST /v1/3d/generations`
 
